@@ -1,0 +1,477 @@
+import AppKit
+import AVKit
+import SwiftUI
+
+struct ViewerView: View {
+    let item: MediaItem
+    @Environment(LibraryStore.self) private var store
+
+    @State private var image: NSImage?
+    @State private var player: AVPlayer?
+    @State private var errorText: String?
+    @State private var isLoading = true
+    @State private var drag: CGSize = .zero
+    @State private var scrollMonitor: Any?
+    @State private var scrollAccum: CGSize = .zero
+    @State private var scrollArmed = true
+    @State private var showInfo = false
+    @State private var livePlayer: AVPlayer?
+    @State private var isPlayingLive = false
+    @FocusState private var focused: Bool
+
+    /// Follows the pointer 1:1, except past the first/last photo or when pulling up, where it resists.
+    private var dragOffset: CGSize {
+        let towards = drag.width < 0 ? 1 : -1
+        let atEdge = store.neighbor(of: item, delta: towards) == nil
+        return CGSize(width: atEdge ? rubberBand(drag.width) : drag.width,
+                      height: drag.height < 0 ? rubberBand(drag.height, limit: 90) : drag.height)
+    }
+
+    private var liveVideo: MediaItem? { store.liveVideo(for: item) }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.96 - min(max(drag.height, 0) / 700, 0.5)).ignoresSafeArea()
+
+            HStack(spacing: 0) {
+                ZStack {
+                    if let player {
+                        VideoPlayer(player: player)
+                    } else if let image {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .padding(EdgeInsets(top: 24, leading: 24, bottom: 100, trailing: 24))
+                            .id(item.id)
+                            .transition(.asymmetric(
+                                insertion: .move(edge: store.stepDirection > 0 ? .trailing : .leading).combined(with: .opacity),
+                                removal: .move(edge: store.stepDirection > 0 ? .leading : .trailing).combined(with: .opacity)))
+                            .offset(x: dragOffset.width, y: dragOffset.height)
+                            .scaleEffect(1 - min(max(drag.height, 0) / 1000, 0.25))
+                            // Press and hold the photo to play it, like on iOS.
+                            .onLongPressGesture(minimumDuration: 0.2, pressing: { down in
+                                if down { playLive() } else { stopLive() }
+                            }, perform: {})
+                    }
+                    if isPlayingLive, let livePlayer {
+                        LivePlayerView(player: livePlayer)
+                            .padding(EdgeInsets(top: 24, leading: 24, bottom: 100, trailing: 24))
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+                    if isLoading {
+                        MinimalLoader(size: 30, color: .white).transition(.opacity)
+                    }
+                    if let errorText {
+                        Label(errorText, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.white)
+                            .padding(12)
+                            .glassSurface(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { value in
+                            var t = Transaction(); t.disablesAnimations = true     // 1:1 with the pointer
+                            withTransaction(t) { drag = value.translation }
+                        }
+                        .onEnded { value in
+                            // Decide from where the motion would come to rest, not just where it stopped.
+                            let w = value.predictedEndTranslation.width, h = value.predictedEndTranslation.height
+                            let moved = abs(value.translation.width) > 8 || abs(value.translation.height) > 8
+                            var carriedMomentum = false
+                            if moved, abs(h) > abs(w) * 1.2 {
+                                if h > 260 { store.closeViewer(); carriedMomentum = true }
+                                else if h < -200 { withAnimation(.fluid) { showInfo = true } }
+                            } else if moved, abs(w) > 220 {
+                                let delta = w < 0 ? 1 : -1
+                                if store.neighbor(of: item, delta: delta) != nil {
+                                    store.stepViewer(delta); carriedMomentum = true
+                                }
+                            }
+                            withAnimation(carriedMomentum ? .fluid : .fluidBounce) { drag = .zero }
+                        }
+                )
+
+                if showInfo {
+                    InfoPanel(item: item)
+                        .frame(width: 290)
+                        .transition(.move(edge: .trailing))
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                topBar
+                if liveVideo != nil {
+                    liveBadge.padding(.leading, 18)
+                }
+                Spacer()
+            }
+
+            VStack {
+                Spacer()
+                FilmstripView()
+                    .padding(.bottom, 14)
+            }
+
+            HStack {
+                navButton(symbol: "chevron.left", delta: -1)
+                Spacer()
+                navButton(symbol: "chevron.right", delta: 1)
+            }
+            .padding(.horizontal, 14)
+        }
+        .focusable()
+        .focused($focused)
+        .focusEffectDisabled()
+        .onKeyPress(.leftArrow) { store.stepViewer(-1); return .handled }
+        .onKeyPress(.rightArrow) { store.stepViewer(1); return .handled }
+        .onKeyPress(.escape) { store.closeViewer(); return .handled }
+        .onKeyPress(.space) {
+            guard let player else { return .ignored }
+            if player.timeControlStatus == .playing { player.pause() } else { player.play() }
+            return .handled
+        }
+        .animation(.easeInOut(duration: 0.2), value: showInfo)
+        .animation(.easeInOut(duration: 0.15), value: isPlayingLive)
+        .animation(.easeOut(duration: 0.2), value: isLoading)
+        .task(id: item.id + "|" + (item.versionTag ?? "")) { await load() }
+        .onAppear { focused = true; installScrollMonitor() }
+        .onDisappear { player?.pause(); livePlayer?.pause(); removeScrollMonitor() }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
+            if let finished = note.object as? AVPlayerItem, finished === livePlayer?.currentItem {
+                isPlayingLive = false
+                livePlayer?.seek(to: .zero)
+            }
+        }
+    }
+
+    // MARK: Live Photo
+
+    private var liveBadge: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "livephoto")
+            Text("LIVE").font(.caption.weight(.bold))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .glassSurface(in: Capsule(), interactive: true)
+        .foregroundStyle(isPlayingLive ? Color.yellow : Color.white)
+        .contentShape(Capsule())
+        .onHover { inside in
+            if inside { playLive() } else { stopLive() }
+        }
+        .onTapGesture { if isPlayingLive { stopLive() } else { playLive() } }
+        .help("Hover to play, or press and hold the photo")
+    }
+
+    private func playLive() {
+        guard let p = livePlayer, !isPlayingLive else { return }
+        if p.currentItem?.status == .failed {
+            // Pre-signed cloud links expire; fetch a fresh one and try again.
+            Task { await reloadLive(thenPlay: true) }
+            return
+        }
+        p.seek(to: .zero)
+        p.play()
+        isPlayingLive = true
+    }
+
+    private func stopLive() {
+        livePlayer?.pause()
+        livePlayer?.seek(to: .zero)
+        isPlayingLive = false
+    }
+
+    /// Creates the player for the motion clip. AVPlayer streams it with range requests and starts
+    /// buffering immediately, so playback begins almost instantly without downloading the file.
+    @MainActor
+    private func prepareLive() async {
+        guard let clip = liveVideo, let account = store.account(for: item),
+              let access = try? await MediaLoader.shared.streamingAccess(for: clip, account: account),
+              !Task.isCancelled else { return }
+        let options: [String: Any]? = access.headers.isEmpty
+            ? nil : ["AVURLAssetHTTPHeaderFieldsKey": access.headers]
+        let asset = AVURLAsset(url: access.url, options: options)
+        let p = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+        p.automaticallyWaitsToMinimizeStalling = false
+        livePlayer = p
+    }
+
+    @MainActor
+    private func reloadLive(thenPlay: Bool) async {
+        await prepareLive()
+        if thenPlay { playLive() }
+    }
+
+    // MARK: Chrome
+
+    private var topBar: some View {
+        GlassGroup(spacing: 16) {
+            HStack(spacing: 12) {
+                Button { store.closeViewer() } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 38, height: 38)
+                }
+                .glassSurface(in: Circle(), interactive: true)
+                .help("Close (Esc)")
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.name).font(.headline).lineLimit(1)
+                    Text(item.date.formatted(date: .complete, time: .shortened))
+                        .font(.caption).foregroundStyle(.white.opacity(0.7))
+                }
+                Spacer()
+
+                HStack(spacing: 18) {
+                    Button { withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { store.toggleFavorite(item) } } label: {
+                        Image(systemName: store.favorites.contains(item.id) ? "heart.fill" : "heart")
+                            .symbolEffect(.bounce, value: store.favorites.contains(item.id))
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    .help("Favorite")
+
+                    Button { Task { await saveCopy() } } label: {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .help("Save a Copy…")
+
+                    Menu {
+                        AddToAlbumMenu(items: [item])
+                        ShareExportButtons(items: [item])
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Share, export or add to an album")
+
+                    Button { store.beginEditing(item) } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .help(item.kind == .photo ? "Edit" : "Trim")
+
+                    Button { store.requestDelete([item]) } label: {
+                        Image(systemName: "trash")
+                    }
+                    .help("Move to Trash")
+
+                    Button { showInfo.toggle() } label: {
+                        Image(systemName: showInfo ? "info.circle.fill" : "info.circle")
+                    }
+                    .help("Info")
+                }
+                .buttonStyle(.pressable)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .glassSurface(in: Capsule(), interactive: true)
+            }
+        }
+        .buttonStyle(.plain)
+        .font(.title3)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+    }
+
+    /// Two-finger trackpad swipes: left/right = previous/next, up = show info, down = close.
+    private func installScrollMonitor() {
+        guard scrollMonitor == nil else { return }
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            guard event.hasPreciseScrollingDeltas, !store.pointerOverFilmstrip else { return event }
+
+            // Momentum events trail every swipe; ignore them so one swipe = one step.
+            if !event.momentumPhase.isEmpty { return nil }
+            if event.phase.contains(.began) {
+                scrollAccum = .zero
+                scrollArmed = true
+            }
+            if event.phase.contains(.ended) || event.phase.contains(.cancelled) {
+                scrollAccum = .zero
+                scrollArmed = true
+                return nil
+            }
+            guard scrollArmed else { return nil }
+
+            scrollAccum.width += event.scrollingDeltaX
+            scrollAccum.height += event.scrollingDeltaY
+            let w = scrollAccum.width, h = scrollAccum.height
+
+            if abs(w) > 70, abs(w) > abs(h) * 1.5 {
+                store.stepViewer(w < 0 ? 1 : -1)
+            } else if abs(h) > 90, abs(h) > abs(w) * 1.5 {
+                if h > 0 { withAnimation(.fluid) { showInfo = true } }
+                else { store.closeViewer() }
+            } else {
+                return nil
+            }
+            scrollArmed = false          // stay disarmed until the fingers lift
+            scrollAccum = .zero
+            return nil
+        }
+    }
+
+    private func removeScrollMonitor() {
+        if let m = scrollMonitor { NSEvent.removeMonitor(m); scrollMonitor = nil }
+    }
+
+    private func navButton(symbol: String, delta: Int) -> some View {
+        Button { store.stepViewer(delta) } label: {
+            Image(systemName: symbol)
+                .font(.title3.weight(.semibold))
+                .frame(width: 46, height: 46)
+        }
+        .buttonStyle(.pressable)
+        .foregroundStyle(.white)
+        .glassSurface(in: Circle(), interactive: true)
+    }
+
+    // MARK: Loading
+
+    @MainActor
+    private func load() async {
+        player?.pause()
+        player = nil
+        livePlayer?.pause()
+        livePlayer = nil
+        isPlayingLive = false
+        image = nil
+        errorText = nil
+        isLoading = true
+
+        guard let account = store.account(for: item) else {
+            errorText = "This source is no longer connected."
+            isLoading = false
+            return
+        }
+
+        // Show the (usually cached) thumbnail immediately while the original loads.
+        if let thumb = await ThumbnailService.shared.image(for: item, account: account) {
+            if !Task.isCancelled, image == nil { image = thumb }
+        }
+
+        do {
+            switch item.kind {
+            case .photo:
+                // Streamed into memory only; nothing is written to disk.
+                let full = try await MediaLoader.shared.image(for: item, account: account)
+                guard !Task.isCancelled else { return }
+                image = full
+                isLoading = false
+
+                // Warm the next photo so paging forward feels instant (also memory-only).
+                for delta in [1, -1] {
+                    if let near = store.neighbor(of: item, delta: delta), near.kind == .photo,
+                       let nearAccount = store.account(for: near) {
+                        Task.detached(priority: .utility) {
+                            _ = try? await MediaLoader.shared.image(for: near, account: nearAccount)
+                        }
+                    }
+                }
+                if liveVideo != nil { await prepareLive() }
+            case .video:
+                let access = try await MediaLoader.shared.streamingAccess(for: item, account: account)
+                guard !Task.isCancelled else { return }
+                let options: [String: Any]? = access.headers.isEmpty
+                    ? nil : ["AVURLAssetHTTPHeaderFieldsKey": access.headers]
+                let asset = AVURLAsset(url: access.url, options: options)
+                let p = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                player = p
+                p.play()
+            }
+        } catch {
+            if !Task.isCancelled { errorText = error.localizedDescription }
+        }
+        if !Task.isCancelled { isLoading = false }
+    }
+
+    @MainActor
+    private func saveCopy() async {
+        guard let account = store.account(for: item) else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = item.name
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            try await MediaLoader.shared.save(item, account: account, to: dest)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+}
+
+struct InfoPanel: View {
+    let item: MediaItem
+    @Environment(LibraryStore.self) private var store
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Info").font(.headline)
+            row("Name", item.name)
+            row("Date", item.date.formatted(date: .abbreviated, time: .shortened))
+            if let w = item.width, let h = item.height { row("Dimensions", "\(w) × \(h)") }
+            if let clip = store.liveVideo(for: item) {
+                row("Live Photo", "Yes — \(ByteCountFormatter.string(fromByteCount: clip.size, countStyle: .file)) motion clip")
+            }
+            row("Size", ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
+            if let account = store.account(for: item) {
+                row("Source", "\(account.kind.title) — \(account.displayName)")
+            }
+            row("Folder", item.folder.isEmpty ? "Top level" : item.folder)
+            Spacer()
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .foregroundStyle(.white)
+        .glassSurface(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .padding(.top, 64)
+        .padding([.trailing, .bottom], 12)
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption).foregroundStyle(.white.opacity(0.6))
+            Text(value).font(.callout).textSelection(.enabled)
+        }
+    }
+}
+
+// MARK: - Video layer without transport controls (for Live Photo playback)
+
+struct LivePlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> PlayerLayerView {
+        let view = PlayerLayerView()
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateNSView(_ view: PlayerLayerView, context: Context) {
+        if view.playerLayer.player !== player { view.playerLayer.player = player }
+    }
+}
+
+final class PlayerLayerView: NSView {
+    let playerLayer = AVPlayerLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        playerLayer.videoGravity = .resizeAspect
+        layer?.addSublayer(playerLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.frame = bounds
+        CATransaction.commit()
+    }
+}

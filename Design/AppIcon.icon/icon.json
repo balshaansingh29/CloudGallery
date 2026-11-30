@@ -1,0 +1,16 @@
+{
+  "fill": {
+    "linear-gradient": ["srgb:0.30,0.66,1.00000,1.00000", "srgb:0.10,0.31,0.85000,1.00000"]
+  },
+  "groups": [
+    {
+      "layers": [
+        { "image-name": "scene.svg", "name": "scene", "glass": false },
+        { "image-name": "cloud.svg", "name": "cloud", "glass": true }
+      ],
+      "shadow": { "kind": "neutral", "opacity": 0.5 },
+      "translucency": { "enabled": true, "value": 0.4 }
+    }
+  ],
+  "supported-platforms": { "squares": ["macOS"] }
+}

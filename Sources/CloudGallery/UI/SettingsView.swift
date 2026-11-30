@@ -1,0 +1,197 @@
+import AppKit
+import SwiftUI
+
+/// The Settings window (⌘,): General, Appearance, Sources and About.
+struct SettingsView: View {
+    var body: some View {
+        TabView {
+            GeneralSettings()
+                .tabItem { Label("General", systemImage: "gearshape") }
+            AppearanceSettings()
+                .tabItem { Label("Appearance", systemImage: "paintbrush") }
+            SourcesView(showsDone: false)
+                .tabItem { Label("Sources", systemImage: "externaldrive.connected.to.line.below") }
+            AboutSettings()
+                .tabItem { Label("About", systemImage: "info.circle") }
+        }
+        .frame(width: 600, height: 580)
+    }
+}
+
+private struct GeneralSettings: View {
+    @Environment(LibraryStore.self) private var store
+    @AppStorage("defaultGrouping") private var defaultGrouping = Grouping.month.rawValue
+    @AppStorage("defaultThumbSize") private var defaultThumbSize = 160.0
+    @AppStorage("autoSyncMinutes") private var autoSyncMinutes = 5
+    @AppStorage("confirmBeforeTrash") private var confirmBeforeTrash = true
+
+    var body: some View {
+        Form {
+            Section("Library") {
+                Picker("Group photos by", selection: $defaultGrouping) {
+                    Text("Month").tag(Grouping.month.rawValue)
+                    Text("Day").tag(Grouping.day.rawValue)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: defaultGrouping) {
+                    withAnimation(.fluid) { store.grouping = Grouping(rawValue: defaultGrouping) ?? .month }
+                }
+
+                LabeledContent("Default thumbnail size") {
+                    Slider(value: $defaultThumbSize, in: 90...320)
+                        .frame(width: 180)
+                        .onChange(of: defaultThumbSize) { store.thumbSize = defaultThumbSize }
+                }
+
+                Picker("Check sources for new photos", selection: $autoSyncMinutes) {
+                    Text("Every 5 minutes").tag(5)
+                    Text("Every 15 minutes").tag(15)
+                    Text("Every 30 minutes").tag(30)
+                    Text("Only when I sync").tag(0)
+                }
+            }
+
+            Section("Deleting") {
+                Toggle("Ask before moving items to the Trash", isOn: $confirmBeforeTrash)
+                Text("Deleted items always go to the macOS Trash, so they can be put back.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("Reset") {
+                Button("Restore Default Settings") { restore() }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func restore() {
+        let keys = ["defaultGrouping", "defaultThumbSize", "autoSyncMinutes", "confirmBeforeTrash",
+                    "gridSpacing", "gridCornerRadius", "reduceAnimations", "glassIntensity", "glassTint"]
+        keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        defaultGrouping = Grouping.month.rawValue
+        defaultThumbSize = 160
+        autoSyncMinutes = 5
+        confirmBeforeTrash = true
+    }
+}
+
+private struct AppearanceSettings: View {
+    @AppStorage("gridSpacing") private var spacing = 2.0
+    @AppStorage("gridCornerRadius") private var radius = 0.0
+    @AppStorage("reduceAnimations") private var reduceAnimations = false
+    @AppStorage("glassIntensity") private var glassIntensity = 0.5
+    @AppStorage("glassTint") private var glassTint = true
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+
+    var body: some View {
+        Form {
+            Section("Grid") {
+                preview
+                LabeledContent("Spacing") {
+                    Slider(value: $spacing, in: 0...12, step: 1).frame(width: 180)
+                }
+                LabeledContent("Rounded corners") {
+                    Slider(value: $radius, in: 0...16, step: 1).frame(width: 180)
+                }
+            }
+
+            Section("Accent color") {
+                LabeledContent {
+                    Button("Open System Settings…") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Appearance-Settings.extension") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle().fill(Color.accentColor).frame(width: 14, height: 14)
+                        Text("Matches your Mac")
+                    }
+                }
+                Text("Selection, buttons, loaders and glass tint follow the accent color chosen in System Settings → Appearance, and update right away when you change it.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("Liquid Glass") {
+                glassPreview
+                LabeledContent("Intensity") {
+                    HStack {
+                        Text("Clear").font(.caption).foregroundStyle(.secondary)
+                        Slider(value: $glassIntensity, in: 0...1).frame(width: 160)
+                        Text("Frosted").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Toggle("Tint glass with the accent color", isOn: $glassTint)
+                Text("Applies to the toolbar capsules, selection bar, viewer controls, filmstrip and info panel. Full Liquid Glass needs macOS 26; earlier versions use matching materials.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("Motion") {
+                Toggle("Reduce animations", isOn: $reduceAnimations)
+                Text(systemReduceMotion
+                     ? "Reduce Motion is also on in macOS, so animations are already simplified."
+                     : "Replaces sliding and springs with quick fades. Also follows the macOS Reduce Motion setting.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if systemReduceTransparency {
+                    Text("Reduce Transparency is on in macOS: glass surfaces are shown solid.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .animation(.fluid, value: spacing)
+        .animation(.fluid, value: radius)
+    }
+
+    /// Glass over a colorful backdrop so changes to the slider are easy to see.
+    private var glassPreview: some View {
+        ZStack {
+            LinearGradient(colors: [.pink, .orange, .yellow, .green, .cyan, .purple],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            HStack(spacing: 14) {
+                Image(systemName: "heart.fill")
+                Image(systemName: "square.and.arrow.up")
+                Image(systemName: "trash")
+            }
+            .font(.title3)
+            .padding(.horizontal, 22).frame(height: 46)
+            .glassSurface(in: Capsule(), interactive: true)
+        }
+        .frame(height: 90)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    /// Live preview of the two grid settings.
+    private var preview: some View {
+        let colors: [Color] = [0.58, 0.08, 0.35, 0.92, 0.5, 0.13, 0.75, 0.02].map { Color(hue: $0, saturation: 0.55, brightness: 0.9) }
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: spacing), count: 4), spacing: spacing) {
+            ForEach(Array(colors.enumerated()), id: \.offset) { _, c in
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(LinearGradient(colors: [c, c.opacity(0.65)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .aspectRatio(1, contentMode: .fit)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct AboutSettings: View {
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable().frame(width: 96, height: 96)
+                .appearRise()
+            Text("Cloud Gallery").font(.title.weight(.semibold)).appearRise(delay: 0.05)
+            Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0")")
+                .foregroundStyle(.secondary).appearRise(delay: 0.1)
+            Text("Browse photos and videos from your cloud folders in one place. Originals stay where they are and are streamed only when you view them.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: 380)
+                .appearRise(delay: 0.15)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(30)
+    }
+}

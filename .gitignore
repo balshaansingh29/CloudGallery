@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+*.xcodeproj
+CloudGallery.app/
+CloudGallery.dmg
+.DS_Store
+.agents/
+.gemini/

@@ -1,0 +1,388 @@
+import AppKit
+import SwiftUI
+
+/// Where every visible cell sits, in the scroll content's coordinate space (used to find the photo under the pointer).
+private struct CellFrames: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+struct GalleryGridView: View {
+    @Environment(LibraryStore.self) private var store
+    @AppStorage("gridSpacing") private var gridSpacing = 2.0
+    @AppStorage("gridCornerRadius") private var cornerRadius = 0.0
+    @FocusState private var focused: Bool
+
+    @State private var frames: [String: CGRect] = [:]
+    @State private var contentWidth: CGFloat = 800
+    @State private var hoverPoint: CGPoint?
+    @State private var pressureMonitor: Any?
+    @State private var lastStage = 0
+
+    /// Columns the adaptive grid will lay out, so up/down arrows move by one row.
+    private var columns: Int {
+        let available = max(contentWidth - 20, store.thumbSize)
+        return max(1, Int((available + gridSpacing) / (store.thumbSize + gridSpacing)))
+    }
+
+    var body: some View {
+        Group {
+            if store.accounts.isEmpty && store.isLoaded {
+                EmptyLibraryView()
+            } else if store.sections.isEmpty {
+                if store.isSyncing {
+                    LoadingState(caption: "Reading your libraries…")
+                        .transition(.opacity)
+                } else {
+                    ContentUnavailableView(
+                        store.searchText.isEmpty ? "Nothing here yet" : "No results",
+                        systemImage: store.searchText.isEmpty ? "photo.on.rectangle" : "magnifyingglass",
+                        description: Text(store.searchText.isEmpty
+                                          ? "Photos and videos from your sources will appear here."
+                                          : "Try a different search."))
+                }
+            } else {
+                grid
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if store.selectedIDs.count >= (store.selectMode ? 1 : 2) && store.viewerItemID == nil {
+                SelectionBar()
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.fluid, value: store.selectedIDs.count >= (store.selectMode ? 1 : 2))
+        .navigationTitle(store.title)
+        .navigationSubtitle("\(store.flat.count.formatted()) items")
+    }
+
+    private var grid: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18, pinnedViews: [.sectionHeaders]) {
+                    ForEach(store.sections) { section in
+                        Section {
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: store.thumbSize,
+                                                              maximum: store.thumbSize * 1.6),
+                                                   spacing: gridSpacing)],
+                                spacing: gridSpacing
+                            ) {
+                                ForEach(section.items) { item in
+                                    GridCell(item: item,
+                                             isSelected: store.selectedIDs.contains(item.id),
+                                             isFavorite: store.favorites.contains(item.id),
+                                             isLive: store.liveMap[item.id] != nil,
+                                             selectMode: store.selectMode,
+                                             cornerRadius: cornerRadius)
+                                        .background(GeometryReader { geo in
+                                            Color.clear.preference(
+                                                key: CellFrames.self,
+                                                value: [item.id: geo.frame(in: .named("grid"))])
+                                        })
+                                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                                }
+                            }
+                        } header: {
+                            SectionHeader(title: section.title, count: section.items.count)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 24)
+                .coordinateSpace(name: "grid")
+                .background(GeometryReader { geo in
+                    Color.clear.onAppear { contentWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { contentWidth = geo.size.width }
+                })
+                .onPreferenceChange(CellFrames.self) { frames = $0 }
+                .onContinuousHover(coordinateSpace: .named("grid")) { phase in
+                    switch phase {
+                    case .active(let point): hoverPoint = point
+                    case .ended: hoverPoint = nil
+                    }
+                }
+                .simultaneousGesture(TapGesture().onEnded { focused = true })
+            }
+            .focusable()
+            .focused($focused)
+            .focusEffectDisabled()
+            .onAppear { focused = true; installPressureMonitor() }
+            .onDisappear { removePressureMonitor() }
+            .onKeyPress(phases: [.down, .repeat]) { press in handleKey(press) }
+            .onChange(of: store.cursorID) { _, id in
+                guard let id else { return }
+                withAnimation(.fluid) { proxy.scrollTo(id) }
+            }
+        }
+    }
+
+    // MARK: Keyboard
+
+    private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+        guard store.viewerItemID == nil, store.editingItemID == nil else { return .ignored }
+        let extend = press.modifiers.contains(.shift)
+        let peeking = store.peekItemID != nil
+
+        switch press.key {
+        case .space:
+            store.togglePeek()
+        case .leftArrow:
+            if peeking { store.movePeek(by: -1) } else { store.moveCursor(by: -1, extend: extend) }
+        case .rightArrow:
+            if peeking { store.movePeek(by: 1) } else { store.moveCursor(by: 1, extend: extend) }
+        case .upArrow:
+            if peeking { store.movePeek(by: -columns) } else { store.moveCursor(by: -columns, extend: extend) }
+        case .downArrow:
+            if peeking { store.movePeek(by: columns) } else { store.moveCursor(by: columns, extend: extend) }
+        case .return:
+            store.openCursor()
+        case .escape:
+            if peeking { store.endPeek() } else if store.selectMode { store.toggleSelectMode() } else { store.clearSelection() }
+        default:
+            return .ignored
+        }
+        return .handled
+    }
+
+    // MARK: Force Touch
+
+    /// A firm press (the trackpad's second click stage) on a photo peeks at it.
+    private func installPressureMonitor() {
+        guard pressureMonitor == nil else { return }
+        pressureMonitor = NSEvent.addLocalMonitorForEvents(matching: .pressure) { event in
+            let stage = event.stage
+            defer { lastStage = stage }
+            guard stage == 2, lastStage < 2,
+                  store.viewerItemID == nil, store.editingItemID == nil,
+                  let point = hoverPoint,
+                  let id = frames.first(where: { $0.value.contains(point) })?.key,
+                  let item = store.item(withID: id) else { return event }
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+            store.peek(item)
+            return event
+        }
+    }
+
+    private func removePressureMonitor() {
+        if let m = pressureMonitor { NSEvent.removeMonitor(m); pressureMonitor = nil }
+    }
+}
+
+/// Plain, quiet section title; a soft fade behind it keeps it legible while pinned.
+struct SectionHeader: View {
+    let title: String
+    let count: Int
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title).font(.title3.weight(.semibold))
+            Text("\(count)").font(.callout).foregroundStyle(.tertiary)
+                .contentTransition(.numericText())
+                .animation(.fluid, value: count)
+            Spacer()
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+        .background(
+            LinearGradient(colors: [Color(nsColor: .windowBackgroundColor).opacity(0.92),
+                                    Color(nsColor: .windowBackgroundColor).opacity(0)],
+                           startPoint: .top, endPoint: .bottom)
+        )
+    }
+}
+
+struct GridCell: View {
+    let item: MediaItem
+    // Plain values (not read from the store) so a cell only redraws when its own state changes.
+    let isSelected: Bool
+    let isFavorite: Bool
+    let isLive: Bool
+    var selectMode = false
+    var cornerRadius: Double = 0
+    @Environment(LibraryStore.self) private var store
+    @State private var image: NSImage?
+    @State private var hovering = false
+
+    private var radius: Double { isSelected ? max(cornerRadius, 6) : cornerRadius }
+
+    var body: some View {
+        Color.primary.opacity(0.05)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let image {
+                    Image(nsImage: image).resizable().scaledToFill().transition(.opacity)
+                }
+            }
+            .overlay { badges }
+            .overlay(alignment: .topLeading) {
+                if selectMode {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .symbolRenderingMode(isSelected ? .palette : .monochrome)
+                        .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.9),
+                                         isSelected ? Color.accentColor : Color.white.opacity(0.9))
+                        .shadow(color: .black.opacity(0.45), radius: 2)
+                        .padding(7)
+                        .transition(.scale(scale: 0.5).combined(with: .opacity))
+                        .allowsHitTesting(false)
+                }
+            }
+            .overlay {
+                Rectangle().fill(.white.opacity(hovering && !isSelected ? 0.07 : 0)).allowsHitTesting(false)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            // Selected photos sit slightly inset inside an accent ring.
+            .scaleEffect(isSelected ? 0.93 : 1)
+            .overlay {
+                RoundedRectangle(cornerRadius: radius + 2, style: .continuous)
+                    .strokeBorder(Color.accentColor, lineWidth: 2.5)
+                    .opacity(isSelected ? 1 : 0)
+            }
+            .animation(.press, value: isSelected)
+            .animation(.easeOut(duration: 0.2), value: image != nil)
+            .animation(.easeOut(duration: 0.12), value: hovering)
+            .onHover { hovering = $0 }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { store.openViewer(item) }
+            .onTapGesture {
+                let flags = NSEvent.modifierFlags
+                store.select(item, extend: flags.contains(.command) || store.selectMode,
+                             range: flags.contains(.shift))
+            }
+            .onDrag {
+                // Inside the app the payload adds photos to a sidebar album; other apps and Finder get the
+                // file itself (only available for folders on this Mac).
+                let ids = store.selectedIDs.contains(item.id) ? Array(store.selectedIDs) : [item.id]
+                let provider: NSItemProvider
+                if let account = store.account(for: item), account.kind == .local, let root = account.rootPath {
+                    let url = URL(fileURLWithPath: root).appendingPathComponent(item.remoteID)
+                    provider = NSItemProvider(contentsOf: url) ?? NSItemProvider()
+                } else {
+                    provider = NSItemProvider()
+                }
+                provider.registerObject(ids.joined(separator: "\n") as NSString, visibility: .ownProcess)
+                return provider
+            }
+            .contextMenu {
+                let targets = store.targets(for: item)
+                Button("Open") { store.openViewer(item) }
+                Button("Peek") { store.peek(item) }
+                Button("Edit…") { store.beginEditing(item) }
+                Divider()
+                AddToAlbumMenu(items: targets)
+                if case .userAlbum(let albumID)? = store.selection {
+                    Button("Remove from Album") { store.remove(targets, from: albumID) }
+                }
+                ShareExportButtons(items: targets)
+                Divider()
+                Button(isFavorite ? "Remove from Favorites" : "Add to Favorites") {
+                    store.toggleFavorite(item)
+                }
+                Divider()
+                Button(targets.count > 1 ? "Move \(targets.count) Items to Trash" : "Move to Trash",
+                       role: .destructive) { store.requestDelete(targets) }
+            }
+            .help(item.name)
+            .task(id: item.id) { await loadThumbnail() }
+    }
+
+    /// Small, borderless glyphs: just enough to tell a Live Photo, video or favorite apart.
+    private var badges: some View {
+        ZStack {
+            if isLive {
+                Image(systemName: "livephoto").font(.caption2.weight(.semibold))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            if item.kind == .video {
+                Image(systemName: "play.fill").font(.caption2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            }
+            if isFavorite {
+                Image(systemName: "heart.fill").font(.caption2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            }
+        }
+        .padding(7)
+        .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.55), radius: 2, y: 0.5)
+        .allowsHitTesting(false)
+    }
+
+    @MainActor
+    private func loadThumbnail() async {
+        image = await ThumbnailService.shared.image(for: item, account: store.account(for: item))
+    }
+}
+
+struct EmptyLibraryView: View {
+    @Environment(LibraryStore.self) private var store
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "icloud.and.arrow.down")
+                .font(.system(size: 56, weight: .light))
+                .foregroundStyle(.secondary)
+                .symbolEffect(.pulse, options: .repeating.speed(0.4))
+                .appearRise()
+            Text("Bring your photos together").font(.title2.weight(.semibold))
+                .appearRise(delay: 0.08)
+            Text("Connect OneDrive, Google Drive, Dropbox or a folder on this Mac.\nYour files stay where they are — Cloud Gallery only reads them.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .appearRise(delay: 0.16)
+            Button("Add a Source…") { store.showAddSource = true }
+                .prominentGlassButton()
+                .controlSize(.large)
+                .appearRise(delay: 0.24)
+        }
+        .padding(40)
+    }
+}
+
+/// Floating glass bar with actions for a multi-selection.
+struct SelectionBar: View {
+    @Environment(LibraryStore.self) private var store
+
+    var body: some View {
+        let items = store.selectedItems
+        GlassGroup(spacing: 12) {
+            HStack(spacing: 16) {
+                Text("\(items.count) selected")
+                    .font(.callout.weight(.medium)).monospacedDigit()
+                    .contentTransition(.numericText())
+                    .animation(.fluid, value: items.count)
+                Button("Select All") { store.selectAll() }
+                    .buttonStyle(.plain).font(.callout)
+                Divider().frame(height: 18)
+                Menu {
+                    AddToAlbumMenu(items: items)
+                } label: { Image(systemName: "rectangle.stack.badge.plus") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("Add to Album")
+                Button { Task { await ShareExport.share(items, store: store) } } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }.help("Share")
+                Button { Task { await ShareExport.export(items, store: store) } } label: {
+                    Image(systemName: "square.and.arrow.down.on.square")
+                }.help("Export")
+                Button { store.requestDelete(items) } label: {
+                    Image(systemName: "trash")
+                }.help("Move to Trash")
+                Divider().frame(height: 18)
+                Button { withAnimation(.fluid) { store.clearSelection() } } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }.help("Clear Selection")
+            }
+            .buttonStyle(.pressable)
+            .font(.title3)
+            .padding(.horizontal, 20)
+            .frame(height: 46)
+            .glassSurface(in: Capsule(), interactive: true)
+        }
+    }
+}

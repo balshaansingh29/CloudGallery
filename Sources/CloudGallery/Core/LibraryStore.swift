@@ -1,0 +1,1062 @@
+import AppKit
+import Foundation
+import Observation
+import SwiftUI
+
+// MARK: - View-facing types
+
+enum SmartAlbum: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case recents, live, screenshots
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .recents: "Recents"
+        case .live: "Live Photos"
+        case .screenshots: "Screenshots"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .recents: "clock"
+        case .live: "livephoto"
+        case .screenshots: "camera.viewfinder"
+        }
+    }
+}
+
+enum SidebarSelection: Hashable {
+    case all, favorites, photos, videos, places
+    case userAlbum(String)
+    case person(String)
+    case place(String)
+    case smart(SmartAlbum)
+    case account(String)
+    case folder(accountID: String, path: String)
+}
+
+enum Grouping: String, CaseIterable, Identifiable {
+    case month, day
+    var id: String { rawValue }
+}
+
+enum SyncState: Equatable {
+    case idle
+    case syncing(Int)
+    case failed(String)
+    case done(Date)
+}
+
+struct MediaSection: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let items: [MediaItem]
+}
+
+/// One row of the sidebar's album tree. `count` includes everything beneath it.
+struct FolderNode: Identifiable, Hashable, Sendable {
+    let id: String
+    let accountID: String
+    let path: String              // "" = an account wrapper (shown only when several sources exist)
+    var name: String
+    let count: Int
+    let newest: Date
+    var children: [FolderNode]?   // nil = leaf, so no disclosure arrow
+
+    var selection: SidebarSelection {
+        path.isEmpty ? .account(accountID) : .folder(accountID: accountID, path: path)
+    }
+}
+
+struct SmartCounts: Sendable {
+    var recents = 0
+    var live = 0
+    var screenshots = 0
+
+    func count(_ album: SmartAlbum) -> Int {
+        switch album {
+        case .recents: recents
+        case .live: live
+        case .screenshots: screenshots
+        }
+    }
+}
+
+struct LibraryCounts: Sendable {
+    var total = 0
+    var photos = 0
+    var videos = 0
+    var located = 0
+}
+
+/// Library-wide data that only changes when items change (not when the user searches or switches views).
+struct LibraryIndex: Sendable {
+    var items: [MediaItem] = []              // visible items (Live Photo clips folded away), newest first
+    var liveMap: [String: MediaItem] = [:]   // still-photo ID → motion clip
+    var albums: [FolderNode] = []
+    var counts = LibraryCounts()
+    var smart = SmartCounts()
+}
+
+/// What the grid shows right now: the index filtered by selection/search, grouped by date.
+struct ViewSnapshot: Sendable {
+    var sections: [MediaSection] = []
+    var flat: [MediaItem] = []
+}
+
+// MARK: - Snapshot building (runs off the main thread)
+
+enum SnapshotBuilder {
+    private struct Stat {
+        var direct = 0
+        var newest = Date.distantPast
+        mutating func bump(_ d: Date) {
+            direct += 1
+            if d > newest { newest = d }
+        }
+    }
+
+    /// Stage 1 — runs when items change: pair Live Photos, sort once, count, build the album tree.
+    static func buildIndex(items: [MediaItem], accountNames: [String: String]) -> LibraryIndex {
+        var index = LibraryIndex()
+        var stats: [String: [String: Stat]] = [:]      // account → folder path → stats
+
+        let live = LivePhotoPairing.pair(items)
+        index.liveMap = live.map
+        let recentCutoff = Date().addingTimeInterval(-30 * 86_400)
+
+        var visible: [MediaItem] = []
+        visible.reserveCapacity(items.count)
+        for item in items {
+            if live.hidden.contains(item.id) { continue }
+            index.counts.total += 1
+            if item.kind == .photo { index.counts.photos += 1 } else { index.counts.videos += 1 }
+            if item.latitude != nil { index.counts.located += 1 }
+            stats[item.accountID, default: [:]][item.folder, default: Stat()].bump(item.date)
+            if item.date >= recentCutoff { index.smart.recents += 1 }
+            if live.map[item.id] != nil { index.smart.live += 1 }
+            if item.kind == .photo && isScreenshot(item.name) { index.smart.screenshots += 1 }
+            visible.append(item)
+        }
+        visible.sort { a, b in a.date != b.date ? a.date > b.date : a.id < b.id }
+        index.items = visible
+        index.albums = makeAlbums(stats: stats, accountNames: accountNames)
+        return index
+    }
+
+    /// Stage 2 — runs on every selection / search / grouping change. Cheap: no sorting, no re-pairing.
+    static func buildView(
+        index: LibraryIndex, selection: SidebarSelection, query: SearchQuery,
+        favorites: Set<String>, albumMembers: Set<String>, grouping: Grouping
+    ) -> ViewSnapshot {
+        var view = ViewSnapshot()
+        let recentCutoff = Date().addingTimeInterval(-30 * 86_400)
+
+        let filtered: [MediaItem]
+        if case .all = selection, query.isEmpty {
+            filtered = index.items
+        } else {
+            filtered = index.items.filter { item in
+                let inSelection: Bool
+                switch selection {
+                case .all: inSelection = true
+                case .favorites: inSelection = favorites.contains(item.id)
+                case .photos: inSelection = item.kind == .photo
+                case .videos: inSelection = item.kind == .video
+                case .places: inSelection = item.latitude != nil
+                case .userAlbum, .person, .place: inSelection = albumMembers.contains(item.id)
+                case .account(let id): inSelection = item.accountID == id
+                case .folder(let id, let path):
+                    inSelection = item.accountID == id
+                        && (item.folder == path || item.folder.hasPrefix(path + "/"))
+                case .smart(let album):
+                    switch album {
+                    case .recents: inSelection = item.date >= recentCutoff
+                    case .live: inSelection = index.liveMap[item.id] != nil
+                    case .screenshots: inSelection = item.kind == .photo && isScreenshot(item.name)
+                    }
+                }
+                guard inSelection else { return false }
+                if query.isEmpty { return true }
+                return query.matches(item, isLive: index.liveMap[item.id] != nil,
+                                     isFavorite: favorites.contains(item.id))
+            }
+        }
+
+        // Group sequentially (already sorted newest-first).
+        let cal = Calendar.current
+        var sections: [MediaSection] = []
+        var currentKey = ""
+        var currentTitle = ""
+        var bucket: [MediaItem] = []
+
+        func flush() {
+            if !bucket.isEmpty {
+                sections.append(MediaSection(id: currentKey, title: currentTitle, items: bucket))
+                bucket = []
+            }
+        }
+
+        for item in filtered {
+            let c = cal.dateComponents([.year, .month, .day], from: item.date)
+            let key = grouping == .day
+                ? "\(c.year ?? 0)-\(c.month ?? 0)-\(c.day ?? 0)"
+                : "\(c.year ?? 0)-\(c.month ?? 0)"
+            if key != currentKey {
+                flush()
+                currentKey = key
+                currentTitle = grouping == .day
+                    ? item.date.formatted(.dateTime.weekday(.wide).day().month(.wide).year())
+                    : item.date.formatted(.dateTime.month(.wide).year())
+            }
+            bucket.append(item)
+        }
+        flush()
+
+        view.sections = sections
+        view.flat = filtered
+        return view
+    }
+
+    private static func isScreenshot(_ name: String) -> Bool {
+        let n = name.lowercased()
+        return n.hasPrefix("screenshot") || n.hasPrefix("screen shot") || n.hasPrefix("simulator screenshot")
+    }
+
+    // MARK: Smart album tree
+
+    /// Builds the sidebar tree. With one source its folders are shown directly; with several,
+    /// each source becomes a parent row so identical folder names don't get confused.
+    private static func makeAlbums(
+        stats: [String: [String: Stat]], accountNames: [String: String]
+    ) -> [FolderNode] {
+        var perAccount: [(id: String, nodes: [FolderNode], total: Int)] = []
+        for id in stats.keys.sorted() {
+            let folderStats = stats[id] ?? [:]
+            // Prefer hiding tiny folders; if that hides everything (small library), show them all.
+            var nodes = makeTree(stats: folderStats, accountID: id, minCount: 5)
+            if nodes.isEmpty { nodes = makeTree(stats: folderStats, accountID: id, minCount: 1) }
+            if nodes.isEmpty { continue }
+            perAccount.append((id, nodes, folderStats.values.reduce(0) { $0 + $1.direct }))
+        }
+        if perAccount.count == 1 { return perAccount[0].nodes }
+        return perAccount.map { entry in
+            FolderNode(id: "acct|" + entry.id, accountID: entry.id, path: "",
+                       name: accountNames[entry.id] ?? "Source", count: entry.total,
+                       newest: entry.nodes.map(\.newest).max() ?? .distantPast,
+                       children: entry.nodes)
+        }.sorted { $0.newest > $1.newest }
+    }
+
+    private static func makeTree(stats: [String: Stat], accountID: String, minCount: Int) -> [FolderNode] {
+        // parent path → child paths, including every intermediate ancestor
+        var children: [String: [String]] = [:]
+        var known = Set<String>()
+        for path in stats.keys where !path.isEmpty {
+            var p = path
+            while !p.isEmpty, !known.contains(p) {
+                known.insert(p)
+                let parent = (p as NSString).deletingLastPathComponent
+                children[parent, default: []].append(p)
+                p = parent
+            }
+        }
+
+        func build(_ path: String) -> FolderNode {
+            let kids = (children[path] ?? []).map(build)
+            let own = stats[path] ?? Stat()
+            let total = own.direct + kids.reduce(0) { $0 + $1.count }
+            let newest = kids.reduce(own.newest) { max($0, $1.newest) }
+            let visible = kids.filter { $0.count >= minCount }.sorted { $0.newest > $1.newest }
+            let name = (path as NSString).lastPathComponent
+
+            // A folder holding nothing but one sub-folder is merged: "Pictures / Camera Roll".
+            if own.direct == 0, visible.count == 1, kids.count == 1 {
+                var only = visible[0]
+                only.name = name + " / " + only.name
+                return only
+            }
+            return FolderNode(id: accountID + "|" + path, accountID: accountID, path: path,
+                              name: name, count: total, newest: newest,
+                              children: visible.isEmpty ? nil : visible)
+        }
+
+        return (children[""] ?? []).map(build)
+            .filter { $0.count >= minCount }
+            .sorted { $0.newest > $1.newest }
+    }
+}
+
+// MARK: - Persistence
+
+struct PersistedCatalog: Codable {
+    var accounts: [Account]
+    var items: [MediaItem]
+    var cursors: [String: String]
+    var favorites: [String]
+    var userAlbums: [UserAlbum]?
+}
+
+enum CatalogFile {
+    static var url: URL { AppPaths.support.appendingPathComponent("catalog.json") }
+
+    static func read() -> PersistedCatalog? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(PersistedCatalog.self, from: data)
+    }
+
+    static func write(_ catalog: PersistedCatalog) throws {
+        let data = try JSONEncoder().encode(catalog)
+        try data.write(to: url, options: .atomic)
+    }
+}
+
+// MARK: - Store
+
+@MainActor
+@Observable
+final class LibraryStore {
+    // UI state
+    var accounts: [Account] = []
+    var selection: SidebarSelection? = .all
+    var searchText = ""
+    var grouping: Grouping = Grouping(rawValue: UserDefaults.standard.string(forKey: "defaultGrouping") ?? "") ?? .month
+    var thumbSize: Double = {
+        let saved = UserDefaults.standard.double(forKey: "defaultThumbSize")
+        return saved >= 90 ? saved : 160
+    }()
+    var selectedID: String?                 // selection anchor
+    private(set) var cursorID: String?     // item the keyboard cursor is on
+    var viewerItemID: String?
+    var selectedIDs: Set<String> = []
+    /// +1 when the viewer moved forward, -1 backward; drives the slide direction.
+    private(set) var stepDirection = 1
+    var pendingDeletion: [MediaItem] = []
+    private(set) var peekItemID: String?
+    /// While on, clicking a photo toggles it in the selection (shown with check circles).
+    private(set) var selectMode = false
+    var editingItemID: String?
+    var operationError: String?
+    var showAddSource = false
+    var showDuplicates = false
+    var busyMessage: String?
+    var albumPrompt: AlbumPrompt?
+    private(set) var userAlbums: [UserAlbum] = []
+    private(set) var duplicateGroups: [DuplicateGroup] = []
+    private(set) var isScanningDuplicates = false
+    private(set) var people: [Person] = []
+    private(set) var placeGroups: [PlaceGroup] = []
+    private(set) var insightsStatus: String?
+    @ObservationIgnored private var peopleMembers: [String: Set<String>] = [:]
+    @ObservationIgnored private var placeMembers: [String: Set<String>] = [:]
+    @ObservationIgnored private var insightsTask: Task<Void, Never>?
+    var showAllAlbums = false
+    var showAllPeople = false
+    var showAllPlaces = false
+
+    // Derived (rebuilt off-main)
+    private(set) var sections: [MediaSection] = []
+    private(set) var flat: [MediaItem] = [] {
+        didSet { flatIndex = Dictionary(uniqueKeysWithValues: flat.enumerated().map { ($1.id, $0) }) }
+    }
+    /// True while the pointer is over the viewer's filmstrip, so swipe handling leaves its scrolling alone.
+    @ObservationIgnored var pointerOverFilmstrip = false
+    @ObservationIgnored private var flatIndex: [String: Int] = [:]   // O(1) position lookups
+    private(set) var albums: [FolderNode] = []
+    private(set) var smartCounts = SmartCounts()
+    private(set) var counts = LibraryCounts()
+    private(set) var liveMap: [String: MediaItem] = [:]
+    private(set) var favorites: Set<String> = []
+    private(set) var syncStates: [String: SyncState] = [:]
+    private(set) var isLoaded = false
+
+    @ObservationIgnored private var itemsByID: [String: MediaItem] = [:]
+    @ObservationIgnored private var cursors: [String: String] = [:]
+    @ObservationIgnored private var syncTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var index = LibraryIndex()
+    @ObservationIgnored private var indexGeneration = 0
+    @ObservationIgnored private var viewGeneration = 0
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var rebuildTask: Task<Void, Never>?
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var autoSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var lastCloudSync = Date.distantPast
+
+    // MARK: Derived helpers
+
+    /// Derived from `syncStates` (observed) rather than `syncTasks` so the UI refreshes.
+    var isSyncing: Bool {
+        syncStates.values.contains { state in
+            if case .syncing = state { return true }
+            return false
+        }
+    }
+
+    var viewerItem: MediaItem? { viewerItemID.flatMap { itemsByID[$0] } }
+
+    /// The motion clip paired with a still photo, if it is a Live Photo.
+    func liveVideo(for item: MediaItem) -> MediaItem? { liveMap[item.id] }
+
+    func item(withID id: String) -> MediaItem? { itemsByID[id] }
+
+    func account(for item: MediaItem) -> Account? {
+        accounts.first { $0.id == item.accountID }
+    }
+
+    var title: String {
+        switch selection ?? .all {
+        case .all: "All Items"
+        case .favorites: "Favorites"
+        case .photos: "Photos"
+        case .videos: "Videos"
+        case .places: "Places"
+        case .userAlbum(let id): userAlbums.first { $0.id == id }?.name ?? "Album"
+        case .person(let id): people.first { $0.id == id }.map(displayName) ?? "Person"
+        case .place(let name): name
+        case .smart(let album): album.title
+        case .account(let id): accounts.first { $0.id == id }?.displayName ?? "Source"
+        case .folder(_, let path): path.isEmpty ? "Top level" : (path as NSString).lastPathComponent
+        }
+    }
+
+    // MARK: Loading & persistence
+
+    func load() async {
+        guard !isLoaded else { return }
+        let persisted = await Task.detached(priority: .userInitiated) { CatalogFile.read() }.value
+        if let p = persisted {
+            accounts = p.accounts
+            itemsByID = Dictionary(p.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            cursors = p.cursors
+            favorites = Set(p.favorites)
+            userAlbums = p.userAlbums ?? []
+        }
+        isLoaded = true
+        ShareExport.cleanStaging()
+        rebuild()
+        syncAll()
+        startAutoSync()
+        Task.detached(priority: .background) { CacheManager.trimThumbnails() }
+    }
+
+    // MARK: Auto refresh
+
+    /// Picks up new photos (e.g. phone camera uploads) without the user pressing Sync.
+    /// Cheap enough to repeat: EXIF results are cached and online-only placeholders aren't read.
+    func syncCloudSources() {
+        lastCloudSync = .now
+        for a in accounts { sync(a) }
+    }
+
+    func syncIfStale() {
+        if Date.now.timeIntervalSince(lastCloudSync) > 120 { syncCloudSources() }
+    }
+
+    private func startAutoSync() {
+        guard autoSyncTask == nil else { return }
+        autoSyncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let minutes = UserDefaults.standard.object(forKey: "autoSyncMinutes") as? Int ?? 5
+                try? await Task.sleep(nanoseconds: UInt64(max(minutes, 1)) * 60_000_000_000)
+                guard let self else { return }
+                guard minutes > 0 else { continue }                           // 0 = Never
+                if NSApp.isActive { self.syncCloudSources() }   // don't poll while in the background
+            }
+        }
+    }
+
+    private func scheduleSave() {
+        guard saveTask == nil else { return }
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self else { return }
+            self.saveTask = nil
+            let snapshot = PersistedCatalog(
+                accounts: self.accounts, items: Array(self.itemsByID.values),
+                cursors: self.cursors, favorites: Array(self.favorites),
+                userAlbums: self.userAlbums)
+            await Task.detached(priority: .utility) { try? CatalogFile.write(snapshot) }.value
+        }
+    }
+
+    // MARK: Rebuild
+
+    private func scheduleRebuild() {
+        guard rebuildTask == nil else { return }
+        // Re-indexing a big library is the costly step, so back off while a sync streams batches in.
+        let delay: UInt64 = isSyncing ? 1_500_000_000 : 300_000_000
+        rebuildTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            self?.rebuildTask = nil
+            self?.rebuild()
+        }
+    }
+
+    /// Items changed: recompute the library-wide index (Live Photo pairs, albums, counts), then the view.
+    func rebuild() {
+        indexGeneration += 1
+        let gen = indexGeneration
+        let items = Array(itemsByID.values)
+        let names = Dictionary(accounts.map { ($0.id, $0.displayName) }, uniquingKeysWith: { a, _ in a })
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let index = SnapshotBuilder.buildIndex(items: items, accountNames: names)
+            await MainActor.run {
+                guard let self, self.indexGeneration == gen else { return }
+                self.index = index
+                self.counts = index.counts
+                self.smartCounts = index.smart
+                self.albums = index.albums
+                self.liveMap = index.liveMap
+                self.refilter()
+                self.scheduleInsights()
+            }
+        }
+    }
+
+    /// Selection, search, grouping or favorites changed: re-filter the existing index only.
+    func refilter() {
+        viewGeneration += 1
+        let gen = viewGeneration
+        let index = self.index
+        let selection = self.selection ?? .all
+        let query = SearchQuery.parse(searchText)
+        let favorites = self.favorites
+        var members = Set<String>()
+        if case .userAlbum(let id) = selection, let album = userAlbums.first(where: { $0.id == id }) {
+            members = Set(album.itemIDs)
+        } else if case .person(let id) = selection {
+            members = peopleMembers[id] ?? []
+        } else if case .place(let name) = selection {
+            members = placeMembers[name] ?? []
+        }
+        let grouping = self.grouping
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let view = SnapshotBuilder.buildView(
+                index: index, selection: selection, query: query,
+                favorites: favorites, albumMembers: members, grouping: grouping)
+            await MainActor.run {
+                guard let self, self.viewGeneration == gen else { return }
+                // Animate small changes only; re-animating thousands of cells would stutter.
+                let small = !self.flat.isEmpty && abs(view.flat.count - self.flat.count) <= 24
+                    && view.flat.count < 2_000
+                if small {
+                    withAnimation(.fluid) {
+                        self.sections = view.sections
+                        self.flat = view.flat
+                    }
+                } else {
+                    self.sections = view.sections
+                    self.flat = view.flat
+                }
+            }
+        }
+    }
+
+    /// Debounced so typing in the search field doesn't re-filter on every keystroke.
+    func searchChanged() {
+        searchTask?.cancel()
+        searchTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            self?.refilter()
+        }
+    }
+
+    // MARK: Sources
+
+    func addSource(_ kind: ProviderKind) async throws {
+        let account = try await Providers.make(kind).connect()
+        if let i = accounts.firstIndex(where: { $0.id == account.id }) {
+            accounts[i] = account
+        } else {
+            accounts.append(account)
+        }
+        scheduleSave()
+        sync(account)
+    }
+
+    /// One-click add of a folder already kept by the OneDrive / Google Drive / Dropbox / iCloud app.
+    func addDetectedFolder(_ folder: DetectedFolder) {
+        let account = LocalFolderProvider.makeAccount(url: folder.url, name: folder.name)
+        if let i = accounts.firstIndex(where: { $0.id == account.id }) {
+            accounts[i] = account
+        } else {
+            accounts.append(account)
+        }
+        scheduleSave()
+        sync(account)
+    }
+
+    func removeSource(_ account: Account) async {
+        syncTasks[account.id]?.cancel()
+        syncTasks[account.id] = nil
+        await Providers.make(account.kind).disconnect(account: account)
+        accounts.removeAll { $0.id == account.id }
+        itemsByID = itemsByID.filter { $0.value.accountID != account.id }
+        cursors[account.id] = nil
+        syncStates[account.id] = nil
+        if case .account(let id)? = selection, id == account.id { selection = .all }
+        if case .folder(let id, _)? = selection, id == account.id { selection = .all }
+        rebuild()
+        scheduleSave()
+    }
+
+    // MARK: Sync
+
+    func syncAll() {
+        lastCloudSync = .now
+        for a in accounts { sync(a) }
+    }
+
+    func sync(_ account: Account) {
+        guard syncTasks[account.id] == nil else { return }
+        syncStates[account.id] = .syncing(0)
+        let cursor = cursors[account.id]
+
+        syncTasks[account.id] = Task { [weak self] in
+            let provider = Providers.make(account.kind)
+            do {
+                let outcome = try await provider.sync(account: account, cursor: cursor) { batch in
+                    await self?.apply(batch, accountID: account.id)
+                }
+                self?.finishSync(account, outcome: outcome)
+            } catch {
+                if Task.isCancelled || error is CancellationError {
+                    self?.syncTasks[account.id] = nil
+                    self?.syncStates[account.id] = .idle
+                } else {
+                    self?.failSync(account, error: error)
+                }
+            }
+        }
+    }
+
+    private func apply(_ batch: SyncBatch, accountID: String) {
+        for item in batch.upserts { itemsByID[item.id] = item }
+        for rid in batch.deletedRemoteIDs {
+            itemsByID[MediaItem.makeID(accountID: accountID, remoteID: rid)] = nil
+        }
+        if !batch.deletedPathPrefixes.isEmpty {
+            let prefixes = batch.deletedPathPrefixes
+            itemsByID = itemsByID.filter { _, item in
+                guard item.accountID == accountID else { return true }
+                return !prefixes.contains { item.remoteID == $0 || item.remoteID.hasPrefix($0 + "/") }
+            }
+        }
+        if case .syncing(let n)? = syncStates[accountID] {
+            syncStates[accountID] = .syncing(n + batch.upserts.count)
+        }
+        scheduleRebuild()
+        scheduleSave()
+    }
+
+    private func finishSync(_ account: Account, outcome: SyncOutcome) {
+        cursors[account.id] = outcome.cursor
+        if let keep = outcome.authoritativeRemoteIDs {
+            itemsByID = itemsByID.filter { _, item in
+                item.accountID != account.id || keep.contains(item.remoteID)
+            }
+        }
+        syncTasks[account.id] = nil
+        syncStates[account.id] = .done(.now)
+        rebuild()
+        scheduleSave()
+    }
+
+    private func failSync(_ account: Account, error: Error) {
+        syncTasks[account.id] = nil
+        // An expired change token (HTTP 410) means "start over".
+        if case GalleryError.http(410, _) = error {
+            cursors[account.id] = nil
+            sync(account)
+            return
+        }
+        syncStates[account.id] = .failed(error.localizedDescription)
+        rebuild()
+    }
+
+    // MARK: Favorites, viewer, zoom
+
+    func toggleFavorite(_ item: MediaItem) {
+        if favorites.contains(item.id) { favorites.remove(item.id) } else { favorites.insert(item.id) }
+        if selection == .favorites { refilter() }
+        scheduleSave()
+    }
+
+    func openViewer(_ item: MediaItem) {
+        peekItemID = nil
+        cursorID = item.id
+        selectedID = item.id
+        selectedIDs = [item.id]
+        viewerItemID = item.id
+    }
+
+    func closeViewer() { viewerItemID = nil }
+
+    func neighbor(of item: MediaItem, delta: Int) -> MediaItem? {
+        guard let i = flatIndex[item.id] else { return nil }
+        let j = i + delta
+        return flat.indices.contains(j) ? flat[j] : nil
+    }
+
+    /// Jumps straight to an item (filmstrip click).
+    func jumpViewer(to item: MediaItem) {
+        guard let from = viewerItemID.flatMap({ flatIndex[$0] }), let to = flatIndex[item.id], from != to else { return }
+        stepDirection = to > from ? 1 : -1
+        withAnimation(.fluid) {
+            viewerItemID = item.id
+            selectedID = item.id
+            selectedIDs = [item.id]
+        }
+    }
+
+    func stepViewer(_ delta: Int) {
+        guard let id = viewerItemID, let i = flatIndex[id] else { return }
+        let j = i + delta
+        guard flat.indices.contains(j) else { return }
+        stepDirection = delta >= 0 ? 1 : -1
+        withAnimation(.fluid) {
+            viewerItemID = flat[j].id
+            selectedID = flat[j].id
+            selectedIDs = [flat[j].id]
+        }
+    }
+
+    // MARK: Selection
+
+    var editingItem: MediaItem? { editingItemID.flatMap { itemsByID[$0] } }
+
+    /// Plain click selects one; ⌘ toggles; ⇧ extends from the anchor.
+    func select(_ item: MediaItem, extend: Bool = false, range: Bool = false) {
+        if range, let anchor = selectedID,
+           let a = flatIndex[anchor], let b = flatIndex[item.id] {
+            let ids = flat[min(a, b)...max(a, b)].map(\.id)
+            selectedIDs.formUnion(ids)
+        } else if extend {
+            if selectedIDs.contains(item.id) { selectedIDs.remove(item.id) } else { selectedIDs.insert(item.id) }
+            selectedID = item.id
+        } else {
+            selectedIDs = [item.id]
+            selectedID = item.id
+        }
+        cursorID = item.id
+    }
+
+    /// Arrow-key navigation. `step` is ±1 for left/right and ±columns for up/down; `extend` (⇧) grows the
+    /// selection from the anchor to the new position instead of moving it.
+    func moveCursor(by step: Int, extend: Bool) {
+        guard !flat.isEmpty else { return }
+        let current = cursorID.flatMap { flatIndex[$0] } ?? selectedID.flatMap { flatIndex[$0] }
+        let target = min(max((current ?? (step > 0 ? -1 : flat.count)) + step, 0), flat.count - 1)
+        let item = flat[target]
+        cursorID = item.id
+        if extend, let anchor = selectedID.flatMap({ flatIndex[$0] }) ?? current {
+            selectedIDs = Set(flat[min(anchor, target)...max(anchor, target)].map(\.id))
+            if selectedID == nil { selectedID = flat[anchor].id }
+        } else {
+            selectedIDs = [item.id]
+            selectedID = item.id
+        }
+    }
+
+    /// Marquee selection: replaces the selection with `ids` (or adds to `base` when ⌘/⇧ is held).
+    func setSelection(_ ids: Set<String>, keeping base: Set<String> = []) {
+        selectedIDs = base.union(ids)
+        if let first = ids.first, selectedID == nil || !selectedIDs.contains(selectedID!) { selectedID = first }
+    }
+
+    // MARK: Peek (Space bar / Force Touch)
+
+    var peekItem: MediaItem? { peekItemID.flatMap { itemsByID[$0] } }
+
+    func peek(_ item: MediaItem) {
+        cursorID = item.id
+        if !selectedIDs.contains(item.id) { selectedIDs = [item.id]; selectedID = item.id }
+        withAnimation(.fluid) { peekItemID = item.id }
+    }
+
+    func togglePeek() {
+        if peekItemID != nil { endPeek(); return }
+        if let id = cursorID ?? selectedID, let item = itemsByID[id] { peek(item) }
+    }
+
+    func endPeek() {
+        guard peekItemID != nil else { return }
+        withAnimation(.fluid) { peekItemID = nil }
+    }
+
+    /// Arrow keys while peeking move to the neighbouring photo.
+    func movePeek(by step: Int) {
+        moveCursor(by: step, extend: false)
+        if let id = cursorID { withAnimation(.fluid) { peekItemID = id } }
+    }
+
+    func openCursor() {
+        if let id = cursorID ?? selectedID, let item = itemsByID[id] { openViewer(item) }
+    }
+
+    func toggleSelectMode() {
+        withAnimation(.fluid) {
+            selectMode.toggle()
+            if !selectMode { selectedIDs = [] }
+        }
+    }
+
+    func selectAll() { selectedIDs = Set(flat.map(\.id)) }
+    func clearSelection() { selectedIDs = [] }
+
+    var selectedItems: [MediaItem] { flat.filter { selectedIDs.contains($0.id) } }
+
+    /// Right-clicking a selected item acts on the whole selection; otherwise just that item.
+    func targets(for item: MediaItem) -> [MediaItem] {
+        selectedIDs.contains(item.id) ? selectedItems : [item]
+    }
+
+    // MARK: Albums
+
+    struct AlbumPrompt: Identifiable {
+        enum Mode { case create(addingIDs: [String]), rename(id: String), person(id: String) }
+        let id = UUID()
+        let mode: Mode
+        var initialName: String
+    }
+
+    func promptNewAlbum(adding items: [MediaItem] = []) {
+        albumPrompt = AlbumPrompt(mode: .create(addingIDs: items.map(\.id)), initialName: "")
+    }
+
+    func promptRename(_ album: UserAlbum) {
+        albumPrompt = AlbumPrompt(mode: .rename(id: album.id), initialName: album.name)
+    }
+
+    func commit(_ prompt: AlbumPrompt, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        switch prompt.mode {
+        case .create(let ids):
+            let album = UserAlbum(name: trimmed, itemIDs: ids)
+            withAnimation(.fluid) { userAlbums.append(album) }
+            selection = .userAlbum(album.id)
+        case .rename(let id):
+            if let i = userAlbums.firstIndex(where: { $0.id == id }) { userAlbums[i].name = trimmed }
+        case .person(let id):
+            Task { await renamePerson(id, to: trimmed) }
+            return
+        }
+        scheduleSave()
+    }
+
+    func deleteAlbum(_ album: UserAlbum) {
+        withAnimation(.fluid) { userAlbums.removeAll { $0.id == album.id } }
+        if selection == .userAlbum(album.id) { selection = .all }
+        scheduleSave()
+    }
+
+    func add(_ items: [MediaItem], to album: UserAlbum) { add(ids: items.map(\.id), to: album.id) }
+
+    func add(ids: [String], to albumID: String) {
+        guard let i = userAlbums.firstIndex(where: { $0.id == albumID }) else { return }
+        let existing = Set(userAlbums[i].itemIDs)
+        let fresh = ids.filter { !existing.contains($0) && itemsByID[$0] != nil }
+        guard !fresh.isEmpty else { return }
+        userAlbums[i].itemIDs.append(contentsOf: fresh)
+        if selection == .userAlbum(albumID) { refilter() }
+        scheduleSave()
+    }
+
+    func remove(_ items: [MediaItem], from albumID: String) {
+        guard let i = userAlbums.firstIndex(where: { $0.id == albumID }) else { return }
+        let gone = Set(items.map(\.id))
+        userAlbums[i].itemIDs.removeAll { gone.contains($0) }
+        selectedIDs.subtract(gone)
+        refilter()
+        scheduleSave()
+    }
+
+    // MARK: People & places
+
+    func displayName(_ person: Person) -> String {
+        person.name ?? "Person \((people.firstIndex { $0.id == person.id } ?? 0) + 1)"
+    }
+
+    func promptRename(_ person: Person) {
+        albumPrompt = AlbumPrompt(mode: .person(id: person.id), initialName: person.name ?? "")
+    }
+
+    func renamePerson(_ id: String, to name: String) async {
+        await InsightsEngine.shared.rename(id, to: name)
+        if let i = people.firstIndex(where: { $0.id == id }) { people[i].name = name }
+    }
+
+    func mergePerson(_ person: Person, into target: Person) async {
+        await InsightsEngine.shared.merge(person.id, into: target.id)
+        if selection == .person(person.id) { selection = .person(target.id) }
+        await applyPeople()
+    }
+
+    private func scheduleInsights() {
+        guard insightsTask == nil, isLoaded else { return }
+        insightsTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)      // let a sync settle first
+            await self?.runInsights()
+            self?.insightsTask = nil
+        }
+    }
+
+    private func applyPeople() async {
+        let ids = Set(index.items.map(\.id))
+        let result = await Task.detached(priority: .utility) { await InsightsEngine.shared.people(existingItemIDs: ids) }.value
+        withAnimation(.fluid) {
+            people = result
+            peopleMembers = Dictionary(uniqueKeysWithValues: result.map { ($0.id, Set($0.itemIDs)) })
+        }
+        if case .person? = selection { refilter() }
+    }
+
+    private func applyPlaces() async {
+        let cells = await InsightsEngine.shared.placeNames()
+        var members: [String: Set<String>] = [:]
+        for item in index.items {
+            guard PlaceKey.isValid(item.latitude, item.longitude), let lat = item.latitude, let lon = item.longitude,
+                  let name = cells[PlaceKey.cell(lat, lon)], !name.isEmpty else { continue }
+            members[name, default: []].insert(item.id)
+        }
+        withAnimation(.fluid) {
+            placeMembers = members
+            placeGroups = members.map { PlaceGroup(name: $0.key, count: $0.value.count) }
+                .sorted { $0.count != $1.count ? $0.count > $1.count : $0.name < $1.name }
+        }
+        if case .place? = selection { refilter() }
+    }
+
+    private func runInsights() async {
+        let items = index.items
+        guard !items.isEmpty else { return }
+        let accountsByID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+
+        await applyPlaces()                                   // show what is already known right away
+        if UserDefaults.standard.object(forKey: "scanFaces") as? Bool ?? true {
+            await applyPeople()
+            await Task.detached(priority: .background) {
+                await InsightsEngine.shared.scanFaces(
+                    items: items,
+                    image: { item in
+                        let img = await ThumbnailService.shared.image(for: item, account: accountsByID[item.accountID])
+                        return img?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                    },
+                    progress: { done, total in
+                        await MainActor.run { [weak self] in self?.insightsStatus = "Scanning faces \(done)/\(total)" }
+                    })
+            }.value
+            insightsStatus = nil
+            await applyPeople()
+        }
+
+        var seen = Set<String>()
+        var cells: [(key: String, lat: Double, lon: Double)] = []
+        for item in items {
+            guard PlaceKey.isValid(item.latitude, item.longitude), let lat = item.latitude, let lon = item.longitude else { continue }
+            let key = PlaceKey.cell(lat, lon)
+            if seen.insert(key).inserted { cells.append((key, lat, lon)) }
+        }
+        await InsightsEngine.shared.geocode(cells: cells) { [weak self] in
+            await MainActor.run { Task { await self?.applyPlaces() } }
+        }
+        await applyPlaces()
+    }
+
+    // MARK: Duplicates
+
+    func scanDuplicates() {
+        guard !isScanningDuplicates else { return }
+        isScanningDuplicates = true
+        let items = index.items
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let groups = DuplicateFinder.find(items)
+            await MainActor.run {
+                self?.duplicateGroups = groups
+                self?.isScanningDuplicates = false
+            }
+        }
+    }
+
+    // MARK: Editing
+
+    func beginEditing(_ item: MediaItem) { editingItemID = item.id }
+    func endEditing() { editingItemID = nil }
+
+    // MARK: Deleting
+
+    func requestDelete(_ items: [MediaItem]) {
+        guard !items.isEmpty else { return }
+        if UserDefaults.standard.object(forKey: "confirmBeforeTrash") as? Bool ?? true {
+            pendingDeletion = items
+        } else {
+            Task { await deletePending(items) }
+        }
+    }
+
+    func deletePending(_ override: [MediaItem]? = nil) async {
+        let items = override ?? pendingDeletion
+        pendingDeletion = []
+        var failures: [String] = []
+        var removed = Set<String>()
+
+        // If the viewer is open on a deleted item, move to a neighbour that survives.
+        var nextViewer: String?
+        if let vid = viewerItemID, items.contains(where: { $0.id == vid }), let cur = itemsByID[vid] {
+            let gone = Set(items.map(\.id))
+            var d = 1
+            while d < flat.count, nextViewer == nil {
+                if let n = neighbor(of: cur, delta: d), !gone.contains(n.id) { nextViewer = n.id }
+                else if let p = neighbor(of: cur, delta: -d), !gone.contains(p.id) { nextViewer = p.id }
+                d += 1
+            }
+        }
+
+        for item in items {
+            guard let account = account(for: item) else { continue }
+            let provider = Providers.make(account.kind)
+            do {
+                try await provider.delete(item, account: account)
+                removed.insert(item.id)
+                if let clip = liveMap[item.id] {      // a Live Photo's motion clip goes with it
+                    try? await provider.delete(clip, account: account)
+                    removed.insert(clip.id)
+                }
+            } catch {
+                failures.append("\(item.name): \(error.localizedDescription)")
+            }
+        }
+
+        // Update the screen right away (optimistically) instead of waiting for the background rebuild.
+        stepDirection = 1
+        withAnimation(.fluid) {
+            for id in removed {
+                itemsByID[id] = nil
+                favorites.remove(id)
+                selectedIDs.remove(id)
+            }
+            for i in userAlbums.indices { userAlbums[i].itemIDs.removeAll { removed.contains($0) } }
+            if let s = selectedID, removed.contains(s) { selectedID = nil }
+            if let vid = viewerItemID, removed.contains(vid) { viewerItemID = nextViewer }
+            if let e = editingItemID, removed.contains(e) { editingItemID = nil }
+            sections = sections.compactMap { sec in
+                let kept = sec.items.filter { !removed.contains($0.id) }
+                return kept.isEmpty ? nil : MediaSection(id: sec.id, title: sec.title, items: kept)
+            }
+            flat = flat.filter { !removed.contains($0.id) }
+            for id in removed { liveMap[id] = nil }
+        }
+        if !removed.isEmpty { rebuild(); scheduleSave() }
+        if !failures.isEmpty {
+            operationError = failures.prefix(3).joined(separator: "\n")
+                + (failures.count > 3 ? "\n…and \(failures.count - 3) more." : "")
+        }
+    }
+
+    func zoom(by delta: Double) {
+        thumbSize = min(320, max(90, thumbSize + delta))
+    }
+}

@@ -1,0 +1,15 @@
+name: Build DMG
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+jobs:
+  dmg:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./Scripts/make-dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CloudGallery-dmg
+          path: CloudGallery.dmg
