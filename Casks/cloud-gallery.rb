@@ -1,6 +1,6 @@
 cask "cloud-gallery" do
-  version "1.1.2"
-  sha256 "c4b868cf0fa51a517017cb3cc1870cbf5908d6df3b4c9942f62c59ff769e6116"
+  version "1.2.0"
+  sha256 "220fb9f1f0baffe1505c384b289cc7c89a14189fc93ee06266477f5953eaf67a"
 
   url "https://github.com/balshaansingh29/CloudGallery/releases/download/v#{version}/CloudGallery.dmg"
   name "Cloud Gallery"

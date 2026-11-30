@@ -10,11 +10,22 @@ struct AppRelease: Sendable, Equatable, Identifiable {
     let title: String
     let notes: String
     let releasePageURL: URL
-    let downloadURL: URL
+    let downloadURL: URL?
     let assetName: String
     let assetSize: Int64
     let sha256Digest: String?
     let publishedAt: Date?
+}
+
+enum UpdaterSheet: String, Identifiable {
+    case update
+    case changelog
+    var id: String { rawValue }
+}
+
+enum UpdaterSheetHost {
+    case main
+    case settings
 }
 
 enum UpdateState: Equatable {
@@ -42,14 +53,38 @@ enum UpdateState: Equatable {
 final class AppUpdater {
     static let shared = AppUpdater()
     static let repoSlug = "balshaansingh29/CloudGallery"
-    static let fallbackVersion = "1.1.2"
+    static let fallbackVersion = "1.2.0"
 
     var state: UpdateState = .idle
-    var showUpdateSheet = false
+    var activeSheet: UpdaterSheet?
+    var sheetHost: UpdaterSheetHost = .main
     var availableRelease: AppRelease?
+    var pendingInstallConfirmation: AppRelease?
+
+    var releaseHistory: [AppRelease] = []
+    var isLoadingChangelog = false
+    var changelogError: String?
+
+    @ObservationIgnored weak var mainWindow: NSWindow?
+    @ObservationIgnored weak var settingsWindow: NSWindow?
+
+    var showUpdateSheet: Bool {
+        get { activeSheet == .update }
+        set {
+            if newValue {
+                presentSheet(.update)
+            } else if activeSheet == .update {
+                activeSheet = nil
+            }
+        }
+    }
 
     var autoCheckEnabled: Bool {
         didSet { UserDefaults.standard.set(autoCheckEnabled, forKey: Keys.autoCheck) }
+    }
+
+    var askBeforeUpdating: Bool {
+        didSet { UserDefaults.standard.set(askBeforeUpdating, forKey: Keys.askBeforeUpdating) }
     }
 
     var autoInstallEnabled: Bool {
@@ -74,6 +109,7 @@ final class AppUpdater {
 
     private enum Keys {
         static let autoCheck = "updater.autoCheck"
+        static let askBeforeUpdating = "updater.askBeforeUpdating"
         static let autoInstall = "updater.autoInstall"
         static let lastChecked = "updater.lastChecked"
         static let skippedVersion = "updater.skippedVersion"
@@ -84,10 +120,51 @@ final class AppUpdater {
         if defaults.object(forKey: Keys.autoCheck) == nil {
             defaults.set(true, forKey: Keys.autoCheck)
         }
+        if defaults.object(forKey: Keys.askBeforeUpdating) == nil {
+            defaults.set(true, forKey: Keys.askBeforeUpdating)
+        }
         self.autoCheckEnabled = defaults.bool(forKey: Keys.autoCheck)
+        self.askBeforeUpdating = defaults.bool(forKey: Keys.askBeforeUpdating)
         self.autoInstallEnabled = defaults.bool(forKey: Keys.autoInstall)
         self.lastCheckedDate = defaults.object(forKey: Keys.lastChecked) as? Date
         self.skippedVersion = defaults.string(forKey: Keys.skippedVersion)
+    }
+
+    func presentSheet(_ sheet: UpdaterSheet, preferredHost: UpdaterSheetHost? = nil) {
+        let host: UpdaterSheetHost
+        if let preferredHost {
+            host = preferredHost
+        } else if settingsWindow?.isKeyWindow == true {
+            host = .settings
+        } else if mainWindow != nil {
+            host = .main
+        } else if settingsWindow != nil {
+            host = .settings
+        } else {
+            host = .main
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        if let win = (host == .settings ? settingsWindow : mainWindow) {
+            if win.isMiniaturized { win.deminiaturize(nil) }
+            if !win.isVisible || !win.isKeyWindow {
+                win.makeKeyAndOrderFront(nil)
+            }
+        }
+
+        sheetHost = host
+        activeSheet = sheet
+    }
+
+    func dismissSheet() {
+        activeSheet = nil
+    }
+
+    func presentChangelog(from host: UpdaterSheetHost? = nil) {
+        presentSheet(.changelog, preferredHost: host)
+        if releaseHistory.isEmpty && !isLoadingChangelog {
+            Task { await loadChangelog() }
+        }
     }
 
     func checkOnLaunchIfNeeded() async {
@@ -98,15 +175,15 @@ final class AppUpdater {
         await checkForUpdates(userInitiated: false)
     }
 
-    func checkForUpdates(userInitiated: Bool) async {
+    func checkForUpdates(userInitiated: Bool, from host: UpdaterSheetHost? = nil) async {
         guard !state.isBusy else {
-            if userInitiated { showUpdateSheet = true }
+            if userInitiated { presentSheet(.update, preferredHost: host) }
             return
         }
 
         if userInitiated {
             state = .checking
-            showUpdateSheet = true
+            presentSheet(.update, preferredHost: host)
         }
 
         do {
@@ -118,30 +195,78 @@ final class AppUpdater {
                 availableRelease = release
                 state = .available(release)
 
-                if autoInstallEnabled {
+                if autoInstallEnabled && !askBeforeUpdating && !userInitiated {
                     await downloadAndInstall(release)
                 } else if userInitiated || skippedVersion != release.version {
-                    showUpdateSheet = true
+                    presentSheet(.update, preferredHost: host)
                 }
             } else {
                 availableRelease = nil
                 state = .upToDate(lastChecked: now)
+                if userInitiated {
+                    presentSheet(.update, preferredHost: host)
+                }
             }
         } catch {
             if userInitiated {
                 state = .error(error.localizedDescription)
-                showUpdateSheet = true
+                presentSheet(.update, preferredHost: host)
             }
         }
     }
 
+    func requestInstall(_ release: AppRelease, from host: UpdaterSheetHost? = nil) {
+        guard !state.isBusy else {
+            presentSheet(.update, preferredHost: host)
+            return
+        }
+        if askBeforeUpdating {
+            if activeSheet == nil {
+                sheetHost = host ?? (settingsWindow?.isKeyWindow == true ? .settings : .main)
+            }
+            pendingInstallConfirmation = release
+        } else {
+            presentSheet(.update, preferredHost: host)
+            Task { await downloadAndInstall(release) }
+        }
+    }
+
+    func confirmPendingInstall() {
+        guard let release = pendingInstallConfirmation else { return }
+        pendingInstallConfirmation = nil
+        presentSheet(.update, preferredHost: sheetHost)
+        Task { await downloadAndInstall(release) }
+    }
+
     func skip(_ release: AppRelease) {
         skippedVersion = release.version
-        showUpdateSheet = false
+        if activeSheet == .update {
+            activeSheet = nil
+        }
+    }
+
+    func loadChangelog(force: Bool = false) async {
+        if isLoadingChangelog { return }
+        if !force && !releaseHistory.isEmpty { return }
+        isLoadingChangelog = true
+        changelogError = nil
+        defer { isLoadingChangelog = false }
+
+        do {
+            let releases = try await fetchReleaseHistory()
+            releaseHistory = releases
+        } catch {
+            changelogError = error.localizedDescription
+        }
     }
 
     func downloadAndInstall(_ release: AppRelease) async {
         guard activeTask == nil else { return }
+        guard let downloadURL = release.downloadURL else {
+            state = .error("This release does not include a downloadable macOS app archive.")
+            presentSheet(.update, preferredHost: sheetHost)
+            return
+        }
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -154,7 +279,7 @@ final class AppUpdater {
                 try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
 
                 let archiveURL = workDir.appendingPathComponent(release.assetName)
-                try await UpdateDownloader.download(from: release.downloadURL, to: archiveURL) { [weak self] progress in
+                try await UpdateDownloader.download(from: downloadURL, to: archiveURL) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         self?.state = .downloading(release, progress: progress)
                     }
@@ -177,7 +302,7 @@ final class AppUpdater {
             } catch {
                 if !Task.isCancelled {
                     self.state = .error(error.localizedDescription)
-                    self.showUpdateSheet = true
+                    self.presentSheet(.update, preferredHost: self.sheetHost)
                 }
             }
         }
@@ -202,6 +327,32 @@ final class AppUpdater {
             throw UpdateError.invalidURL
         }
 
+        let data = try await fetchGitHubData(from: apiURL, allowNotFound: true)
+        guard let data else { return nil }
+
+        let payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
+        if payload.draft || payload.prerelease {
+            return nil
+        }
+
+        return Self.parseRelease(payload, requireDownloadAsset: true)
+    }
+
+    private func fetchReleaseHistory() async throws -> [AppRelease] {
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(Self.repoSlug)/releases?per_page=25") else {
+            throw UpdateError.invalidURL
+        }
+
+        let data = try await fetchGitHubData(from: apiURL, allowNotFound: true)
+        guard let data else { return [] }
+
+        let payloads = try JSONDecoder().decode([GitHubReleasePayload].self, from: data)
+        return payloads
+            .filter { !$0.draft }
+            .compactMap { Self.parseRelease($0, requireDownloadAsset: false) }
+    }
+
+    private func fetchGitHubData(from apiURL: URL, allowNotFound: Bool) async throws -> Data? {
         var request = URLRequest(url: apiURL)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("CloudGallery/\(currentVersion)", forHTTPHeaderField: "User-Agent")
@@ -217,28 +368,29 @@ final class AppUpdater {
             throw UpdateError.badResponse
         }
 
-        if http.statusCode == 404 {
+        if allowNotFound && http.statusCode == 404 {
             return nil
         }
         guard (200..<300).contains(http.statusCode) else {
             throw UpdateError.httpStatus(http.statusCode)
         }
+        return data
+    }
 
-        let payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
-        if payload.draft || payload.prerelease {
-            return nil
-        }
-
+    private static func parseRelease(_ payload: GitHubReleasePayload, requireDownloadAsset: Bool) -> AppRelease? {
         let asset = payload.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })
             ?? payload.assets.first(where: { $0.name.lowercased().hasSuffix(".zip") })
-        guard let asset,
-              let downloadURL = URL(string: asset.browserDownloadUrl),
-              let pageURL = URL(string: payload.htmlUrl) else {
+        let downloadURL = asset.flatMap { URL(string: $0.browserDownloadUrl) }
+
+        if requireDownloadAsset && (asset == nil || downloadURL == nil) {
+            return nil
+        }
+        guard let pageURL = URL(string: payload.htmlUrl) else {
             return nil
         }
 
         let normalizedVersion = Self.normalizeVersion(payload.tagName)
-        let digest = asset.digest.flatMap { raw -> String? in
+        let digest = asset?.digest.flatMap { raw -> String? in
             raw.lowercased().hasPrefix("sha256:") ? String(raw.dropFirst("sha256:".count)) : nil
         }
 
@@ -249,8 +401,8 @@ final class AppUpdater {
             notes: payload.body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             releasePageURL: pageURL,
             downloadURL: downloadURL,
-            assetName: asset.name,
-            assetSize: asset.size,
+            assetName: asset?.name ?? "",
+            assetSize: asset?.size ?? 0,
             sha256Digest: digest,
             publishedAt: payload.publishedAt.flatMap { DateParsing.iso($0) }
         )

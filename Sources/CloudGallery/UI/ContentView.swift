@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(LibraryStore.self) private var store
+    @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding = false
     @State private var updater = AppUpdater.shared
     @State private var accent = SystemAccent.shared
     @State private var albumName = ""
@@ -145,6 +146,12 @@ struct ContentView: View {
                     .transition(.opacity)
             }
         }
+        .overlay {
+            if store.showOnboarding {
+                OnboardingView()
+                    .transition(.scale(scale: 0.94).combined(with: .opacity))
+            }
+        }
         .overlay(alignment: .top) {
             if let message = store.busyMessage {
                 BusyBanner(message: message, progress: store.busyProgress)
@@ -152,10 +159,16 @@ struct ContentView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+        .animation(.fluid, value: store.showOnboarding)
         .animation(.fluid, value: store.busyMessage == nil)
         .animation(.fluid, value: store.viewerItem == nil)
         .animation(.easeInOut(duration: 0.15), value: store.editingItemID)
         .animation(.fluid, value: store.peekItemID)
+        .onChange(of: store.isLoaded, initial: true) { _, loaded in
+            if loaded && !hasCompletedOnboarding && store.accounts.isEmpty && !store.showOnboarding {
+                store.showOnboarding = true
+            }
+        }
         .confirmationDialog(
             store.pendingDeletion.count == 1
                 ? "Move “\(store.pendingDeletion.first?.name ?? "item")” to the Trash?"

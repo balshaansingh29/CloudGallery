@@ -378,10 +378,16 @@ struct EmptyLibraryView: View {
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .appearRise(delay: 0.16)
-            Button("Add a Source…") { store.showAddSource = true }
-                .prominentGlassButton()
+            HStack(spacing: 12) {
+                Button("Add a Source…") { store.showAddSource = true }
+                    .prominentGlassButton()
+                    .controlSize(.large)
+                Button("Take a Quick Tour") {
+                    withAnimation(.fluid) { store.showOnboarding = true }
+                }
                 .controlSize(.large)
-                .appearRise(delay: 0.24)
+            }
+            .appearRise(delay: 0.24)
         }
         .padding(40)
     }

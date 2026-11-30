@@ -4,6 +4,7 @@ import SwiftUI
 /// The Settings window (⌘,): General, Appearance, Sources and About.
 struct SettingsView: View {
     @State private var accent = SystemAccent.shared
+    @State private var updater = AppUpdater.shared
 
     var body: some View {
         TabView {
@@ -19,6 +20,22 @@ struct SettingsView: View {
         .tint(accent.color)
         .frame(width: 600, height: 580)
         .onAppear { accent.refresh() }
+        .trackWindow { updater.settingsWindow = $0 }
+        .sheet(item: updater.sheetBinding(for: .settings)) { sheet in
+            Group {
+                switch sheet {
+                case .update:
+                    UpdateSheetView(updater: updater)
+                case .changelog:
+                    ChangelogView(updater: updater)
+                }
+            }
+            .tint(accent.color)
+        }
+        .updateConfirmationAlert(
+            updater: updater,
+            isActive: updater.activeSheet == nil && updater.sheetHost == .settings
+        )
     }
 }
 
@@ -202,6 +219,7 @@ private struct AppearanceSettings: View {
 }
 
 private struct AboutSettings: View {
+    @Environment(LibraryStore.self) private var store
     @State private var updater = AppUpdater.shared
 
     var body: some View {
@@ -225,6 +243,25 @@ private struct AboutSettings: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: 400)
                         .appearRise(delay: 0.12)
+                    HStack(spacing: 10) {
+                        Button {
+                            updater.presentChangelog(from: .settings)
+                        } label: {
+                            Label("Changelog…", systemImage: "list.bullet.rectangle.portrait")
+                        }
+                        .controlSize(.small)
+
+                        Button {
+                            store.showOnboarding = true
+                            if let mainWin = updater.mainWindow {
+                                mainWin.makeKeyAndOrderFront(nil)
+                            }
+                        } label: {
+                            Label("Welcome Tour…", systemImage: "sparkles")
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.top, 2)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
@@ -235,14 +272,16 @@ private struct AboutSettings: View {
                     HStack(spacing: 10) {
                         statusText
                         if let release = updater.availableRelease, !updater.state.isBusy {
+                            Button("Check…") {
+                                Task { await updater.checkForUpdates(userInitiated: true, from: .settings) }
+                            }
                             Button("Install \(release.tagName)") {
-                                updater.showUpdateSheet = true
-                                Task { await updater.downloadAndInstall(release) }
+                                updater.requestInstall(release, from: .settings)
                             }
                             .prominentGlassButton()
                         } else {
                             Button("Check for Updates…") {
-                                Task { await updater.checkForUpdates(userInitiated: true) }
+                                Task { await updater.checkForUpdates(userInitiated: true, from: .settings) }
                             }
                             .disabled(updater.state.isBusy)
                         }
@@ -250,8 +289,12 @@ private struct AboutSettings: View {
                 }
 
                 Toggle("Check for updates automatically", isOn: $updater.autoCheckEnabled)
+                Toggle("Ask before updating", isOn: $updater.askBeforeUpdating)
                 Toggle("Automatically download and install updates", isOn: $updater.autoInstallEnabled)
-                Text("Updates are downloaded directly from GitHub Releases, verified, installed in place, and relaunched automatically.")
+                    .disabled(updater.askBeforeUpdating)
+                Text(updater.askBeforeUpdating
+                     ? "Cloud Gallery will ask for confirmation before downloading and installing an update. Turn off “Ask before updating” for hands-free installs."
+                     : "Updates are downloaded directly from GitHub Releases, verified, installed in place, and relaunched automatically.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

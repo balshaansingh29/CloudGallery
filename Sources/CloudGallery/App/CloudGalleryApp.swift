@@ -60,24 +60,46 @@ struct CloudGalleryApp: App {
 
     var body: some Scene {
         WindowGroup("Cloud Gallery") {
-            @Bindable var bindableUpdater = updater
             ContentView()
                 .environment(store)
                 .tint(accent.color)
                 .frame(minWidth: 960, minHeight: 620)
+                .trackWindow { updater.mainWindow = $0 }
                 .task {
                     await store.load()
                     await AppUpdater.shared.checkOnLaunchIfNeeded()
                 }
-                .sheet(isPresented: $bindableUpdater.showUpdateSheet) {
-                    UpdateSheetView(updater: updater)
-                        .tint(accent.color)
+                .sheet(item: updater.sheetBinding(for: .main)) { sheet in
+                    Group {
+                        switch sheet {
+                        case .update:
+                            UpdateSheetView(updater: updater)
+                        case .changelog:
+                            ChangelogView(updater: updater)
+                        }
+                    }
+                    .tint(accent.color)
                 }
+                .updateConfirmationAlert(
+                    updater: updater,
+                    isActive: updater.activeSheet == nil && updater.sheetHost == .main
+                )
         }
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {
                     Task { await updater.checkForUpdates(userInitiated: true) }
+                }
+                Button("Changelog…") {
+                    updater.presentChangelog()
+                }
+                Button("Welcome Tour…") {
+                    if let mainWin = updater.mainWindow {
+                        mainWin.makeKeyAndOrderFront(nil)
+                    }
+                    withAnimation(.fluid) {
+                        store.showOnboarding = true
+                    }
                 }
             }
             CommandGroup(after: .newItem) {

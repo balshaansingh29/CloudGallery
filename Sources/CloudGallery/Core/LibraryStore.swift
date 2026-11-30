@@ -338,6 +338,7 @@ final class LibraryStore {
     var editingItemID: String?
     var operationError: String?
     var showAddSource = false
+    var showOnboarding = false
     var showDuplicates = false
     var busyMessage: String?
     var busyProgress: Double?
