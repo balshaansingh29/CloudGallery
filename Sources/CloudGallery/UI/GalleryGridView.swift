@@ -21,6 +21,12 @@ struct GalleryGridView: View {
     @State private var pressureMonitor: Any?
     @State private var lastStage = 0
 
+    private var showSelectionBar: Bool {
+        guard store.viewerItemID == nil else { return false }
+        if case .person? = store.selection { return !store.selectedIDs.isEmpty }
+        return store.selectedIDs.count >= (store.selectMode ? 1 : 2)
+    }
+
     /// Columns the adaptive grid will lay out, so up/down arrows move by one row.
     private var columns: Int {
         let available = max(contentWidth - 20, store.thumbSize)
@@ -32,29 +38,36 @@ struct GalleryGridView: View {
             if store.accounts.isEmpty && store.isLoaded {
                 EmptyLibraryView()
             } else if store.sections.isEmpty {
-                if store.isSyncing {
-                    LoadingState(caption: "Reading your libraries…")
-                        .transition(.opacity)
-                } else {
-                    ContentUnavailableView(
-                        store.searchText.isEmpty ? "Nothing here yet" : "No results",
-                        systemImage: store.searchText.isEmpty ? "photo.on.rectangle" : "magnifyingglass",
-                        description: Text(store.searchText.isEmpty
-                                          ? "Photos and videos from your sources will appear here."
-                                          : "Try a different search."))
+                VStack(spacing: 0) {
+                    if case .person(let pid)? = store.selection, let person = store.person(withID: pid) {
+                        PersonHeaderBanner(person: person)
+                    }
+                    if store.isSyncing {
+                        LoadingState(caption: "Reading your libraries…")
+                            .transition(.opacity)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ContentUnavailableView(
+                            store.searchText.isEmpty ? "Nothing here yet" : "No results",
+                            systemImage: store.searchText.isEmpty ? "photo.on.rectangle" : "magnifyingglass",
+                            description: Text(store.searchText.isEmpty
+                                              ? "Photos and videos from your sources will appear here."
+                                              : "Try a different search."))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             } else {
                 grid
             }
         }
         .overlay(alignment: .bottom) {
-            if store.selectedIDs.count >= (store.selectMode ? 1 : 2) && store.viewerItemID == nil {
+            if showSelectionBar {
                 SelectionBar()
                     .padding(.bottom, 16)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.fluid, value: store.selectedIDs.count >= (store.selectMode ? 1 : 2))
+        .animation(.fluid, value: showSelectionBar)
         .navigationTitle(store.title)
         .navigationSubtitle("\(store.flat.count.formatted()) items")
     }
@@ -63,6 +76,10 @@ struct GalleryGridView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18, pinnedViews: [.sectionHeaders]) {
+                    if case .person(let pid)? = store.selection,
+                       let person = store.person(withID: pid) {
+                        PersonHeaderBanner(person: person)
+                    }
                     ForEach(store.sections) { section in
                         Section {
                             LazyVGrid(
@@ -278,6 +295,31 @@ struct GridCell: View {
                 if case .userAlbum(let albumID)? = store.selection {
                     Button("Remove from Album") { store.remove(targets, from: albumID) }
                 }
+                if case .person(let pid)? = store.selection, let person = store.person(withID: pid) {
+                    Divider()
+                    let name = store.displayName(person)
+                    let unconfirmedTargets = targets.filter { target in
+                        person.members.first(where: { $0.itemID == target.id })?.isConfirmed != true
+                    }
+                    if !unconfirmedTargets.isEmpty {
+                        Button(targets.count > 1 ? "Confirm \(unconfirmedTargets.count) Are \(name)" : "Confirm This Is \(name)") {
+                            Task { await store.confirmItems(unconfirmedTargets, for: pid) }
+                        }
+                    }
+                    Button(targets.count > 1 ? "Not \(name) (\(targets.count) Items)" : "Not \(name)") {
+                        Task { await store.rejectItems(targets, from: pid) }
+                    }
+                    let others = store.people.filter { $0.id != pid }
+                    if !others.isEmpty {
+                        Menu("Reassign Face To") {
+                            ForEach(others.prefix(15)) { other in
+                                Button(store.displayName(other)) {
+                                    Task { await store.reassignItems(targets, from: pid, to: other.id) }
+                                }
+                            }
+                        }
+                    }
+                }
                 ShareExportButtons(items: targets)
                 Divider()
                 Button(isFavorite ? "Remove from Favorites" : "Add to Favorites") {
@@ -358,6 +400,20 @@ struct SelectionBar: View {
                     .animation(.fluid, value: items.count)
                 Button("Select All") { store.selectAll() }
                     .buttonStyle(.plain).font(.callout)
+                if case .person(let pid)? = store.selection,
+                   let person = store.person(withID: pid) {
+                    let name = store.displayName(person)
+                    Divider().frame(height: 18)
+                    Button {
+                        Task { await store.rejectItems(items, from: pid) }
+                    } label: {
+                        Label("Not \(name)", systemImage: "person.slash")
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .disabled(items.isEmpty)
+                    .help("Remove selected as not \(name)")
+                }
                 Divider().frame(height: 18)
                 Menu {
                     AddToAlbumMenu(items: items)

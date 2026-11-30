@@ -98,6 +98,15 @@ struct ContentView: View {
         .sheet(isPresented: $store.showDuplicates) {
             DuplicatesView().environment(store)
         }
+        .sheet(isPresented: Binding(
+            get: { store.calibratingPersonID != nil },
+            set: { if !$0 { store.calibratingPersonID = nil } }
+        )) {
+            if let pid = store.calibratingPersonID {
+                PersonCalibrationSheet(personID: pid)
+                    .environment(store)
+            }
+        }
         .overlay(alignment: .top) {
             if let message = store.busyMessage {
                 HStack(spacing: 10) {
@@ -183,6 +192,8 @@ struct ContentView: View {
 
 struct SidebarView: View {
     @Environment(LibraryStore.self) private var store
+    @Environment(\.openSettings) private var openSettings
+    @State private var hoveringSettings = false
 
     var body: some View {
         @Bindable var store = store
@@ -337,6 +348,38 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider().opacity(0.5)
+                Button {
+                    openSettings()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "gearshape")
+                            .font(.body)
+                        Text("Settings")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        Text("⌘,")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .foregroundStyle(hoveringSettings ? .primary : .secondary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.primary.opacity(hoveringSettings ? 0.08 : 0))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hoveringSettings = $0 }
+                .help("Open Settings (⌘,)")
+            }
+        }
     }
 }
 

@@ -2,13 +2,53 @@ import AppKit
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var menuObserver: NSObjectProtocol?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Lets the app come to the front and get a menu bar even when launched via `swift run`.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        stripServicesMenu()
+        DispatchQueue.main.async { [weak self] in self?.stripServicesMenu() }
+        menuObserver = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.stripServicesMenu() }
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        stripServicesMenu()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    @MainActor
+    private func stripServicesMenu() {
+        let services = NSApp.servicesMenu
+        NSApp.servicesMenu = nil
+        guard let appMenu = NSApp.mainMenu?.items.first?.submenu else { return }
+        for item in appMenu.items.reversed() {
+            let isServices = (services != nil && item.submenu === services)
+                || item.title == "Services"
+                || item.submenu?.title == "Services"
+            if isServices {
+                appMenu.removeItem(item)
+            }
+        }
+        // Collapse any consecutive separators left behind after removing Services.
+        var prevSeparator = false
+        for item in appMenu.items.reversed() {
+            if item.isSeparatorItem {
+                if prevSeparator { appMenu.removeItem(item) }
+                prevSeparator = true
+            } else {
+                prevSeparator = false
+            }
+        }
+    }
 }
 
 @main

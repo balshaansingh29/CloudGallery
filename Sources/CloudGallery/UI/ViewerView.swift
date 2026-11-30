@@ -421,6 +421,30 @@ struct InfoPanel: View {
                 row("Source", "\(account.kind.title) — \(account.displayName)")
             }
             row("Folder", item.folder.isEmpty ? "Top level" : item.folder)
+            let recognized = store.peopleInItem(item)
+            if !recognized.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("People").font(.caption).foregroundStyle(.white.opacity(0.6))
+                    ForEach(recognized) { person in
+                        Button {
+                            store.closeViewer()
+                            store.selection = .person(person.id)
+                        } label: {
+                            HStack(spacing: 8) {
+                                PersonAvatar(person: person, size: 22)
+                                Text(store.displayName(person)).font(.callout)
+                                Spacer()
+                                if person.doubtCount > 0 {
+                                    Text("\(person.doubtCount)?")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
             Spacer()
         }
         .padding(18)

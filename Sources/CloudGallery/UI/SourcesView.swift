@@ -126,10 +126,16 @@ struct SourcesView: View {
 
                 Section("People") {
                     Toggle("Group photos by the people in them", isOn: $scanFaces)
-                    Text("Faces are found on this Mac using small thumbnails; nothing is uploaded. Place names use Apple's geocoder, which receives approximate coordinates.")
+                    Text("Faces are aligned and matched on this Mac using small previews and per-person calibration; nothing is uploaded. Place names use Apple's geocoder, which receives approximate coordinates.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("Reset People & Places") {
-                        Task { await InsightsEngine.shared.reset() }
+                    HStack {
+                        Button("Re-scan Faces (Keep Names)") {
+                            Task { await store.rescanFacesPreservingNames() }
+                        }
+                        Spacer()
+                        Button("Reset People & Places", role: .destructive) {
+                            Task { await InsightsEngine.shared.reset() }
+                        }
                     }
                 }
 

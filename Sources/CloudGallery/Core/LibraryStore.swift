@@ -352,11 +352,15 @@ final class LibraryStore {
     var showAllAlbums = false
     var showAllPeople = false
     var showAllPlaces = false
+    var calibratingPersonID: String?
+    @ObservationIgnored var calibrationStartAtDoubts = false
 
     // Derived (rebuilt off-main)
     private(set) var sections: [MediaSection] = []
     private(set) var flat: [MediaItem] = [] {
-        didSet { flatIndex = Dictionary(uniqueKeysWithValues: flat.enumerated().map { ($1.id, $0) }) }
+        didSet {
+            flatIndex = Dictionary(flat.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        }
     }
     /// True while the pointer is over the viewer's filmstrip, so swipe handling leaves its scrolling alone.
     @ObservationIgnored var pointerOverFilmstrip = false
@@ -876,8 +880,27 @@ final class LibraryStore {
 
     // MARK: People & places
 
+    var allPhotoIDs: Set<String> { Set(index.items.map(\.id)) }
+
+    var calibratingPerson: Person? {
+        calibratingPersonID.flatMap { id in people.first { $0.id == id } }
+    }
+
+    func person(withID id: String) -> Person? {
+        people.first { $0.id == id }
+    }
+
+    func peopleInItem(_ item: MediaItem) -> [Person] {
+        people.filter { peopleMembers[$0.id]?.contains(item.id) == true }
+    }
+
     func displayName(_ person: Person) -> String {
         person.name ?? "Person \((people.firstIndex { $0.id == person.id } ?? 0) + 1)"
+    }
+
+    func openCalibration(for person: Person, startAtDoubts: Bool = false) {
+        calibrationStartAtDoubts = startAtDoubts || !person.doubts.isEmpty
+        calibratingPersonID = person.id
     }
 
     func promptRename(_ person: Person) {
@@ -892,7 +915,152 @@ final class LibraryStore {
     func mergePerson(_ person: Person, into target: Person) async {
         await InsightsEngine.shared.merge(person.id, into: target.id)
         if selection == .person(person.id) { selection = .person(target.id) }
+        if calibratingPersonID == person.id { calibratingPersonID = target.id }
         await applyPeople()
+    }
+
+    func confirmFace(_ faceID: String, for personID: String) async {
+        await InsightsEngine.shared.confirmFace(faceID, for: personID)
+        await applyPeople()
+    }
+
+    func rejectFace(_ faceID: String, from personID: String) async {
+        if let person = person(withID: personID),
+           person.calibration.confirmedFaceIDs.isEmpty,
+           faceID == personID,
+           let survivor = person.members.first(where: { $0.faceID != faceID }) {
+            await InsightsEngine.shared.confirmFace(survivor.faceID, for: personID)
+        }
+        await InsightsEngine.shared.rejectFace(faceID, from: personID)
+        await applyPeople()
+    }
+
+    func skipDoubt(_ faceID: String, for personID: String) async {
+        await InsightsEngine.shared.skipDoubt(faceID, for: personID)
+        await applyPeople()
+    }
+
+    func toggleReferenceFace(_ faceID: String, for personID: String) async {
+        await InsightsEngine.shared.toggleReferenceFace(faceID, for: personID)
+        await applyPeople()
+    }
+
+    func addReferenceFace(_ faceID: String, to personID: String) async {
+        await InsightsEngine.shared.addReferenceFace(faceID, to: personID)
+        await applyPeople()
+    }
+
+    func reassignFace(_ faceID: String, from oldPersonID: String?, to targetPersonID: String) async {
+        if let oldPersonID, oldPersonID != targetPersonID {
+            await rejectFace(faceID, from: oldPersonID)
+        }
+        await InsightsEngine.shared.addReferenceFace(faceID, to: targetPersonID)
+        await applyPeople()
+    }
+
+    func createPerson(named name: String, fromFace faceID: String, removingFrom oldPersonID: String?) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        _ = await InsightsEngine.shared.createPerson(named: trimmed, fromFace: faceID, removingFrom: oldPersonID)
+        await applyPeople()
+    }
+
+    func updateCalibration(for personID: String, sensitivity: Double, includeSideProfiles: Bool) async {
+        await InsightsEngine.shared.updateCalibration(
+            for: personID, sensitivity: sensitivity, includeSideProfiles: includeSideProfiles
+        )
+        await applyPeople()
+    }
+
+    func resetCalibration(for personID: String) async {
+        await InsightsEngine.shared.resetCalibration(for: personID)
+        await applyPeople()
+    }
+
+    func confirmItem(_ item: MediaItem, for personID: String) async {
+        await confirmItems([item], for: personID)
+    }
+
+    func confirmItems(_ items: [MediaItem], for personID: String) async {
+        guard let person = person(withID: personID) else { return }
+        let targetItemIDs = Set(items.map(\.id))
+        var faceIDs: [String] = []
+        for m in person.members where targetItemIDs.contains(m.itemID) {
+            if !faceIDs.contains(m.faceID) { faceIDs.append(m.faceID) }
+        }
+        for d in person.doubts where targetItemIDs.contains(d.itemID) {
+            if !faceIDs.contains(d.faceID) { faceIDs.append(d.faceID) }
+        }
+        guard !faceIDs.isEmpty else { return }
+        for fid in faceIDs {
+            await InsightsEngine.shared.confirmFace(fid, for: personID)
+        }
+        await applyPeople()
+    }
+
+    func rejectItem(_ item: MediaItem, from personID: String) async {
+        await rejectItems([item], from: personID)
+    }
+
+    func rejectItems(_ items: [MediaItem], from personID: String) async {
+        guard let person = person(withID: personID) else { return }
+        let targetItemIDs = Set(items.map(\.id))
+        var faceIDs: [String] = []
+        for m in person.members where targetItemIDs.contains(m.itemID) {
+            if !faceIDs.contains(m.faceID) { faceIDs.append(m.faceID) }
+        }
+        for d in person.doubts where targetItemIDs.contains(d.itemID) {
+            if !faceIDs.contains(d.faceID) { faceIDs.append(d.faceID) }
+        }
+        guard !faceIDs.isEmpty else { return }
+        let dropSet = Set(faceIDs)
+        if person.calibration.confirmedFaceIDs.isEmpty,
+           dropSet.contains(personID),
+           let survivor = person.members.first(where: { !dropSet.contains($0.faceID) }) {
+            await InsightsEngine.shared.confirmFace(survivor.faceID, for: personID)
+        }
+        await InsightsEngine.shared.rejectFaces(faceIDs, from: personID)
+        selectedIDs.subtract(targetItemIDs)
+        if let s = selectedID, targetItemIDs.contains(s) { selectedID = nil }
+        await applyPeople()
+    }
+
+    func reassignItem(_ item: MediaItem, from oldPersonID: String, to targetPersonID: String) async {
+        await reassignItems([item], from: oldPersonID, to: targetPersonID)
+    }
+
+    func reassignItems(_ items: [MediaItem], from oldPersonID: String, to targetPersonID: String) async {
+        guard let person = person(withID: oldPersonID) else { return }
+        let targetItemIDs = Set(items.map(\.id))
+        var faceIDs: [String] = []
+        for m in person.members where targetItemIDs.contains(m.itemID) {
+            if !faceIDs.contains(m.faceID) { faceIDs.append(m.faceID) }
+        }
+        for d in person.doubts where targetItemIDs.contains(d.itemID) {
+            if !faceIDs.contains(d.faceID) { faceIDs.append(d.faceID) }
+        }
+        guard !faceIDs.isEmpty else { return }
+        let dropSet = Set(faceIDs)
+        if person.calibration.confirmedFaceIDs.isEmpty,
+           dropSet.contains(oldPersonID),
+           let survivor = person.members.first(where: { !dropSet.contains($0.faceID) }) {
+            await InsightsEngine.shared.confirmFace(survivor.faceID, for: oldPersonID)
+        }
+        await InsightsEngine.shared.rejectFaces(faceIDs, from: oldPersonID)
+        for fid in faceIDs {
+            await InsightsEngine.shared.addReferenceFace(fid, to: targetPersonID)
+        }
+        selectedIDs.subtract(targetItemIDs)
+        if let s = selectedID, targetItemIDs.contains(s) { selectedID = nil }
+        await applyPeople()
+    }
+
+    func rescanFacesPreservingNames() async {
+        insightsTask?.cancel()
+        insightsTask = nil
+        await InsightsEngine.shared.prepareRescanPreservingNames()
+        await applyPeople()
+        await runInsights()
     }
 
     private func scheduleInsights() {
@@ -909,7 +1077,7 @@ final class LibraryStore {
         let result = await Task.detached(priority: .utility) { await InsightsEngine.shared.people(existingItemIDs: ids) }.value
         withAnimation(.fluid) {
             people = result
-            peopleMembers = Dictionary(uniqueKeysWithValues: result.map { ($0.id, Set($0.itemIDs)) })
+            peopleMembers = Dictionary(result.map { ($0.id, Set($0.itemIDs)) }, uniquingKeysWith: { a, b in a.union(b) })
         }
         if case .person? = selection { refilter() }
     }
@@ -942,6 +1110,19 @@ final class LibraryStore {
                 await InsightsEngine.shared.scanFaces(
                     items: items,
                     image: { item in
+                        if let account = accountsByID[item.accountID],
+                           account.kind == .local,
+                           let root = account.rootPath {
+                            let url = URL(fileURLWithPath: root).appendingPathComponent(item.remoteID)
+                            let vals = try? url.resourceValues(forKeys: [.fileAllocatedSizeKey, .fileSizeKey])
+                            let allocated = vals?.fileAllocatedSize ?? -1
+                            let size = vals?.fileSize ?? 0
+                            // Read a crisp 960px preview locally without triggering online-only cloud placeholders.
+                            if allocated > 0 || size == 0,
+                               let hi = ImageDecoding.downsampledCG(url: url, maxPixel: 960) {
+                                return hi
+                            }
+                        }
                         let img = await ThumbnailService.shared.image(for: item, account: accountsByID[item.accountID])
                         return img?.cgImage(forProposedRect: nil, context: nil, hints: nil)
                     },
