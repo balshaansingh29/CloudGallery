@@ -47,25 +47,21 @@ Downloads the latest DMG from GitHub Releases, verifies the SHA-256 checksum, in
 curl -fsSL https://raw.githubusercontent.com/balshaansingh29/CloudGallery/main/Scripts/install.sh | bash
 ```
 
-### 🍺 Option 2: Homebrew Formula *(Builds from Source — No Quarantine, Includes `cloud-gallery` CLI)*
+### 🍺 Option 2: Homebrew Formula *(One-Liner — Builds from Source, Includes `cloud-gallery` CLI)*
 
 ```bash
-brew tap balshaansingh29/tap
-brew trust balshaansingh29/tap
-brew install --formula balshaansingh29/tap/cloud-gallery
+brew tap balshaansingh29/tap && brew trust balshaansingh29/tap && brew install --formula balshaansingh29/tap/cloud-gallery
 ```
 
 Launch anytime from Terminal with `cloud-gallery` (or link into `/Applications` as shown in caveats).
 
-### 🍻 Option 3: Homebrew Cask *(Pre-Built DMG)*
+### 🍻 Option 3: Homebrew Cask *(One-Liner — Pre-Built DMG)*
 
 ```bash
-brew tap balshaansingh29/tap
-brew trust balshaansingh29/tap
-brew install --cask --no-quarantine balshaansingh29/tap/cloud-gallery
+brew tap balshaansingh29/tap && brew trust balshaansingh29/tap && brew install --cask --no-quarantine balshaansingh29/tap/cloud-gallery
 ```
 
-*(Homebrew 7+ requires `brew trust` once for third-party taps. Upgrade anytime with `brew upgrade cloud-gallery` or `brew upgrade --cask cloud-gallery`.)*
+*(Upgrade anytime with `brew upgrade cloud-gallery` or `brew upgrade --cask cloud-gallery`.)*
 
 ### 📦 Option 4: Direct DMG Download
 
