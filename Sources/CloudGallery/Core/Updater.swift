@@ -1,0 +1,601 @@
+import AppKit
+import CryptoKit
+import Foundation
+import Observation
+
+struct AppRelease: Sendable, Equatable, Identifiable {
+    var id: String { version }
+    let version: String
+    let tagName: String
+    let title: String
+    let notes: String
+    let releasePageURL: URL
+    let downloadURL: URL
+    let assetName: String
+    let assetSize: Int64
+    let sha256Digest: String?
+    let publishedAt: Date?
+}
+
+enum UpdateState: Equatable {
+    case idle
+    case checking
+    case upToDate(lastChecked: Date)
+    case available(AppRelease)
+    case downloading(AppRelease, progress: Double)
+    case verifying(AppRelease)
+    case installing(AppRelease)
+    case error(String)
+
+    var isBusy: Bool {
+        switch self {
+        case .checking, .downloading, .verifying, .installing:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class AppUpdater {
+    static let shared = AppUpdater()
+    static let repoSlug = "balshaansingh29/CloudGallery"
+    static let fallbackVersion = "1.0.0"
+
+    var state: UpdateState = .idle
+    var showUpdateSheet = false
+    var availableRelease: AppRelease?
+
+    var autoCheckEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoCheckEnabled, forKey: Keys.autoCheck) }
+    }
+
+    var autoInstallEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoInstallEnabled, forKey: Keys.autoInstall) }
+    }
+
+    var lastCheckedDate: Date? {
+        didSet { UserDefaults.standard.set(lastCheckedDate, forKey: Keys.lastChecked) }
+    }
+
+    var skippedVersion: String? {
+        didSet { UserDefaults.standard.set(skippedVersion, forKey: Keys.skippedVersion) }
+    }
+
+    var currentVersion: String {
+        let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? Self.fallbackVersion : trimmed
+    }
+
+    private var activeTask: Task<Void, Never>?
+
+    private enum Keys {
+        static let autoCheck = "updater.autoCheck"
+        static let autoInstall = "updater.autoInstall"
+        static let lastChecked = "updater.lastChecked"
+        static let skippedVersion = "updater.skippedVersion"
+    }
+
+    private init() {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: Keys.autoCheck) == nil {
+            defaults.set(true, forKey: Keys.autoCheck)
+        }
+        self.autoCheckEnabled = defaults.bool(forKey: Keys.autoCheck)
+        self.autoInstallEnabled = defaults.bool(forKey: Keys.autoInstall)
+        self.lastCheckedDate = defaults.object(forKey: Keys.lastChecked) as? Date
+        self.skippedVersion = defaults.string(forKey: Keys.skippedVersion)
+    }
+
+    func checkOnLaunchIfNeeded() async {
+        guard autoCheckEnabled else { return }
+        if let last = lastCheckedDate, Date().timeIntervalSince(last) < 12 * 3600 {
+            return
+        }
+        await checkForUpdates(userInitiated: false)
+    }
+
+    func checkForUpdates(userInitiated: Bool) async {
+        guard !state.isBusy else {
+            if userInitiated { showUpdateSheet = true }
+            return
+        }
+
+        if userInitiated {
+            state = .checking
+            showUpdateSheet = true
+        }
+
+        do {
+            let release = try await fetchLatestRelease()
+            let now = Date()
+            lastCheckedDate = now
+
+            if let release, Self.isVersion(release.version, newerThan: currentVersion) {
+                availableRelease = release
+                state = .available(release)
+
+                if autoInstallEnabled {
+                    await downloadAndInstall(release)
+                } else if userInitiated || skippedVersion != release.version {
+                    showUpdateSheet = true
+                }
+            } else {
+                availableRelease = nil
+                state = .upToDate(lastChecked: now)
+            }
+        } catch {
+            if userInitiated {
+                state = .error(error.localizedDescription)
+                showUpdateSheet = true
+            }
+        }
+    }
+
+    func skip(_ release: AppRelease) {
+        skippedVersion = release.version
+        showUpdateSheet = false
+    }
+
+    func downloadAndInstall(_ release: AppRelease) async {
+        guard activeTask == nil else { return }
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.activeTask = nil }
+
+            do {
+                self.state = .downloading(release, progress: 0)
+                let workDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("CloudGalleryUpdate-\(UUID().uuidString)", isDirectory: true)
+                try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+                let archiveURL = workDir.appendingPathComponent(release.assetName)
+                try await UpdateDownloader.download(from: release.downloadURL, to: archiveURL) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.state = .downloading(release, progress: progress)
+                    }
+                }
+
+                self.state = .verifying(release)
+                try await Task.detached(priority: .userInitiated) {
+                    try Self.verifyArchive(at: archiveURL, expectedDigest: release.sha256Digest)
+                }.value
+
+                self.state = .installing(release)
+                let stagedApp = try await Task.detached(priority: .userInitiated) {
+                    try Self.extractApp(from: archiveURL, in: workDir)
+                }.value
+
+                let targetApp = Self.targetApplicationURL()
+                try Self.launchSwapAndRelaunch(stagedApp: stagedApp, targetApp: targetApp, workDir: workDir)
+
+                NSApp.terminate(nil)
+            } catch {
+                if !Task.isCancelled {
+                    self.state = .error(error.localizedDescription)
+                    self.showUpdateSheet = true
+                }
+            }
+        }
+        activeTask = task
+        await task.value
+    }
+
+    func cancelActiveDownload() {
+        activeTask?.cancel()
+        activeTask = nil
+        if let release = availableRelease {
+            state = .available(release)
+        } else {
+            state = .idle
+        }
+    }
+
+    // MARK: - GitHub Releases API
+
+    private func fetchLatestRelease() async throws -> AppRelease? {
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(Self.repoSlug)/releases/latest") else {
+            throw UpdateError.invalidURL
+        }
+
+        var request = URLRequest(url: apiURL)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("CloudGallery/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 20
+
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw UpdateError.badResponse
+        }
+
+        if http.statusCode == 404 {
+            return nil
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw UpdateError.httpStatus(http.statusCode)
+        }
+
+        let payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
+        if payload.draft || payload.prerelease {
+            return nil
+        }
+
+        let asset = payload.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })
+            ?? payload.assets.first(where: { $0.name.lowercased().hasSuffix(".zip") })
+        guard let asset,
+              let downloadURL = URL(string: asset.browserDownloadUrl),
+              let pageURL = URL(string: payload.htmlUrl) else {
+            return nil
+        }
+
+        let normalizedVersion = Self.normalizeVersion(payload.tagName)
+        let digest = asset.digest.flatMap { raw -> String? in
+            raw.lowercased().hasPrefix("sha256:") ? String(raw.dropFirst("sha256:".count)) : nil
+        }
+
+        return AppRelease(
+            version: normalizedVersion,
+            tagName: payload.tagName,
+            title: payload.name?.isEmpty == false ? payload.name! : "Cloud Gallery \(normalizedVersion)",
+            notes: payload.body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            releasePageURL: pageURL,
+            downloadURL: downloadURL,
+            assetName: asset.name,
+            assetSize: asset.size,
+            sha256Digest: digest,
+            publishedAt: payload.publishedAt.flatMap { DateParsing.iso($0) }
+        )
+    }
+
+    // MARK: - Version Comparison
+
+    static func normalizeVersion(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("v") || s.hasPrefix("V") {
+            s.removeFirst()
+        }
+        return s
+    }
+
+    static func isVersion(_ candidate: String, newerThan current: String) -> Bool {
+        let a = parseVersion(candidate)
+        let b = parseVersion(current)
+        let count = max(a.numbers.count, b.numbers.count)
+        for idx in 0..<count {
+            let av = idx < a.numbers.count ? a.numbers[idx] : 0
+            let bv = idx < b.numbers.count ? b.numbers[idx] : 0
+            if av != bv { return av > bv }
+        }
+        if a.preRelease == nil && b.preRelease != nil { return true }
+        if a.preRelease != nil && b.preRelease == nil { return false }
+        if let ap = a.preRelease, let bp = b.preRelease {
+            return ap.compare(bp, options: .numeric) == .orderedDescending
+        }
+        return false
+    }
+
+    private static func parseVersion(_ raw: String) -> (numbers: [Int], preRelease: String?) {
+        let clean = normalizeVersion(raw)
+        let parts = clean.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: true)
+        let core = parts.first.map(String.init) ?? clean
+        let pre = parts.count > 1 ? String(parts[1]) : nil
+        let nums = core.split(separator: ".").map { Int($0) ?? 0 }
+        return (nums, pre)
+    }
+
+    // MARK: - Verification, Extraction & Install
+
+    nonisolated private static func verifyArchive(at url: URL, expectedDigest: String?) throws {
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else { throw UpdateError.emptyDownload }
+
+        if let expectedDigest, !expectedDigest.isEmpty {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            while true {
+                let chunk = try handle.read(upToCount: 1024 * 1024) ?? Data()
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+            }
+            let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            guard actual.caseInsensitiveCompare(expectedDigest) == .orderedSame else {
+                throw UpdateError.checksumMismatch
+            }
+        }
+    }
+
+    nonisolated private static func extractApp(from archiveURL: URL, in workDir: URL) throws -> URL {
+        let stagedDir = workDir.appendingPathComponent("staged", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+
+        let ext = archiveURL.pathExtension.lowercased()
+        if ext == "dmg" {
+            let mountPoint = workDir.appendingPathComponent("mount", isDirectory: true)
+            try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
+            try runTool("/usr/bin/hdiutil", args: [
+                "attach", archiveURL.path,
+                "-nobrowse", "-readonly", "-noverify",
+                "-mountpoint", mountPoint.path
+            ])
+            defer {
+                _ = try? runTool("/usr/bin/hdiutil", args: ["detach", mountPoint.path, "-quiet", "-force"])
+            }
+
+            let sourceApp = try findAppBundle(in: mountPoint)
+            let destApp = stagedDir.appendingPathComponent(sourceApp.lastPathComponent)
+            try runTool("/usr/bin/ditto", args: [sourceApp.path, destApp.path])
+            _ = try? runTool("/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", destApp.path])
+            return destApp
+        } else if ext == "zip" {
+            let unpackDir = workDir.appendingPathComponent("unpack", isDirectory: true)
+            try FileManager.default.createDirectory(at: unpackDir, withIntermediateDirectories: true)
+            try runTool("/usr/bin/ditto", args: ["-xk", archiveURL.path, unpackDir.path])
+            let sourceApp = try findAppBundle(in: unpackDir)
+            let destApp = stagedDir.appendingPathComponent(sourceApp.lastPathComponent)
+            try runTool("/usr/bin/ditto", args: [sourceApp.path, destApp.path])
+            _ = try? runTool("/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", destApp.path])
+            return destApp
+        } else {
+            throw UpdateError.unsupportedArchive
+        }
+    }
+
+    nonisolated private static func findAppBundle(in directory: URL) throws -> URL {
+        let items = try FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        if let exact = items.first(where: { $0.lastPathComponent == "CloudGallery.app" }) {
+            return exact
+        }
+        if let anyApp = items.first(where: { $0.pathExtension.lowercased() == "app" }) {
+            return anyApp
+        }
+        throw UpdateError.missingAppBundle
+    }
+
+    private static func targetApplicationURL() -> URL {
+        let current = Bundle.main.bundleURL
+        if current.pathExtension.lowercased() == "app" {
+            return current
+        }
+        let systemApps = URL(fileURLWithPath: "/Applications/CloudGallery.app")
+        if FileManager.default.isWritableFile(atPath: "/Applications") {
+            return systemApps
+        }
+        let userApps = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications", isDirectory: true)
+        try? FileManager.default.createDirectory(at: userApps, withIntermediateDirectories: true)
+        return userApps.appendingPathComponent("CloudGallery.app")
+    }
+
+    private static func launchSwapAndRelaunch(stagedApp: URL, targetApp: URL, workDir: URL) throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let parentDir = targetApp.deletingLastPathComponent()
+        let needsElevation = !FileManager.default.isWritableFile(atPath: parentDir.path)
+
+        let scriptURL = workDir.appendingPathComponent("install-update.sh")
+        let script = """
+        #!/bin/sh
+        PID="$1"
+        SRC="$2"
+        DST="$3"
+        WORK="$4"
+        i=0
+        while kill -0 "$PID" 2>/dev/null && [ $i -lt 150 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        BACKUP="${DST}.backup.$$"
+        if [ -e "$DST" ]; then
+            mv "$DST" "$BACKUP" || exit 1
+        fi
+        if /usr/bin/ditto "$SRC" "$DST"; then
+            rm -rf "$BACKUP"
+            /usr/bin/xattr -dr com.apple.quarantine "$DST" 2>/dev/null || true
+            /usr/bin/open -n "$DST"
+        else
+            [ -e "$BACKUP" ] && mv "$BACKUP" "$DST"
+            exit 1
+        fi
+        rm -rf "$WORK"
+        """
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        if needsElevation {
+            let escaped = [scriptURL.path, "\(pid)", stagedApp.path, targetApp.path, workDir.path]
+                .map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+                .joined(separator: " ")
+            let appleScriptSource = "do shell script \"/bin/sh \(escaped) >/dev/null 2>&1 &\" with administrator privileges"
+            var errorInfo: NSDictionary?
+            guard let appleScript = NSAppleScript(source: appleScriptSource) else {
+                throw UpdateError.installFailed("Unable to prepare administrator installer.")
+            }
+            appleScript.executeAndReturnError(&errorInfo)
+            if let errorInfo {
+                let message = errorInfo[NSAppleScript.errorMessage] as? String ?? "Administrator permission was denied."
+                throw UpdateError.installFailed(message)
+            }
+        } else {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = [scriptURL.path, "\(pid)", stagedApp.path, targetApp.path, workDir.path]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+        }
+    }
+
+    @discardableResult
+    nonisolated private static func runTool(_ path: String, args: [String]) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = args
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        process.waitUntilExit()
+        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        guard process.terminationStatus == 0 else {
+            throw UpdateError.installFailed(output.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return output
+    }
+}
+
+// MARK: - Download Helper
+
+private final class UpdateDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destination: URL
+    private let onProgress: @Sendable (Double) -> Void
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var session: URLSession?
+
+    private init(destination: URL, onProgress: @escaping @Sendable (Double) -> Void) {
+        self.destination = destination
+        self.onProgress = onProgress
+    }
+
+    static func download(
+        from url: URL,
+        to destination: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        let helper = UpdateDownloader(destination: destination, onProgress: onProgress)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                helper.continuation = cont
+                let config = URLSessionConfiguration.ephemeral
+                config.requestCachePolicy = .reloadIgnoringLocalCacheData
+                let session = URLSession(configuration: config, delegate: helper, delegateQueue: nil)
+                helper.session = session
+                session.downloadTask(with: url).resume()
+            }
+        } onCancel: {
+            helper.session?.invalidateAndCancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let fraction = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+        onProgress(fraction)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        do {
+            if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw UpdateError.httpStatus(http.statusCode)
+            }
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.moveItem(at: location, to: destination)
+            onProgress(1.0)
+            continuation?.resume()
+        } catch {
+            continuation?.resume(throwing: error)
+        }
+        continuation = nil
+        session.finishTasksAndInvalidate()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error, let cont = continuation {
+            cont.resume(throwing: error)
+            continuation = nil
+            session.finishTasksAndInvalidate()
+        }
+    }
+}
+
+// MARK: - Supporting Types
+
+private struct GitHubReleasePayload: Decodable {
+    let tagName: String
+    let name: String?
+    let body: String?
+    let htmlUrl: String
+    let publishedAt: String?
+    let draft: Bool
+    let prerelease: Bool
+    let assets: [Asset]
+
+    struct Asset: Decodable {
+        let name: String
+        let size: Int64
+        let browserDownloadUrl: String
+        let digest: String?
+
+        enum CodingKeys: String, CodingKey {
+            case name
+            case size
+            case browserDownloadUrl = "browser_download_url"
+            case digest
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case tagName = "tag_name"
+        case name
+        case body
+        case htmlUrl = "html_url"
+        case publishedAt = "published_at"
+        case draft
+        case prerelease
+        case assets
+    }
+}
+
+private enum UpdateError: LocalizedError {
+    case invalidURL
+    case badResponse
+    case httpStatus(Int)
+    case emptyDownload
+    case checksumMismatch
+    case unsupportedArchive
+    case missingAppBundle
+    case installFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "Invalid update URL."
+        case .badResponse:
+            return "Unexpected response from GitHub."
+        case .httpStatus(let code):
+            return "GitHub returned HTTP \(code)."
+        case .emptyDownload:
+            return "Downloaded update file was empty."
+        case .checksumMismatch:
+            return "Update verification failed (SHA-256 mismatch)."
+        case .unsupportedArchive:
+            return "Unsupported update package format."
+        case .missingAppBundle:
+            return "Could not find CloudGallery.app inside the update."
+        case .installFailed(let message):
+            return message.isEmpty ? "Could not install the update." : message
+        }
+    }
+}

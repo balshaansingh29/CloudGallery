@@ -177,21 +177,108 @@ private struct AppearanceSettings: View {
 }
 
 private struct AboutSettings: View {
+    @State private var updater = AppUpdater.shared
+
     var body: some View {
-        VStack(spacing: 14) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable().frame(width: 96, height: 96)
-                .appearRise()
-            Text("Cloud Gallery").font(.title.weight(.semibold)).appearRise(delay: 0.05)
-            Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0")")
-                .foregroundStyle(.secondary).appearRise(delay: 0.1)
-            Text("Browse photos and videos from your cloud folders in one place. Originals stay where they are and are streamed only when you view them.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 380)
-                .appearRise(delay: 0.15)
+        @Bindable var updater = updater
+
+        Form {
+            Section {
+                VStack(spacing: 10) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable().frame(width: 84, height: 84)
+                        .appearRise()
+                    Text("Cloud Gallery")
+                        .font(.title2.weight(.semibold))
+                        .appearRise(delay: 0.04)
+                    Text("Version \(updater.currentVersion)")
+                        .foregroundStyle(.secondary)
+                        .appearRise(delay: 0.08)
+                    Text("Browse photos and videos from your cloud folders in one place. Originals stay where they are and are streamed only when you view them.")
+                        .font(.callout)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: 400)
+                        .appearRise(delay: 0.12)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            }
+
+            Section("Software Updates") {
+                LabeledContent("Status") {
+                    HStack(spacing: 10) {
+                        statusText
+                        if let release = updater.availableRelease, !updater.state.isBusy {
+                            Button("Install \(release.tagName)") {
+                                updater.showUpdateSheet = true
+                                Task { await updater.downloadAndInstall(release) }
+                            }
+                            .prominentGlassButton()
+                        } else {
+                            Button("Check for Updates…") {
+                                Task { await updater.checkForUpdates(userInitiated: true) }
+                            }
+                            .disabled(updater.state.isBusy)
+                        }
+                    }
+                }
+
+                Toggle("Check for updates automatically", isOn: $updater.autoCheckEnabled)
+                Toggle("Automatically download and install updates", isOn: $updater.autoInstallEnabled)
+                Text("Updates are downloaded directly from GitHub Releases, verified, installed in place, and relaunched automatically.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Links") {
+                LabeledContent("GitHub Repository") {
+                    Link("balshaansingh29/CloudGallery",
+                         destination: URL(string: "https://github.com/\(AppUpdater.repoSlug)")!)
+                }
+                LabeledContent("Homebrew") {
+                    Text("brew install --cask --no-quarantine cloud-gallery")
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(30)
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private var statusText: some View {
+        switch updater.state {
+        case .checking:
+            HStack(spacing: 6) {
+                MinimalLoader(size: 13, lineWidth: 1.5)
+                Text("Checking…").font(.caption).foregroundStyle(.secondary)
+            }
+        case .available(let release):
+            Text("\(release.tagName) available")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.tint)
+        case .downloading(_, let progress):
+            Text("Downloading \(Int((progress * 100).rounded()))%")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        case .verifying:
+            Text("Verifying…").font(.caption).foregroundStyle(.secondary)
+        case .installing:
+            Text("Installing…").font(.caption).foregroundStyle(.secondary)
+        case .upToDate(let date):
+            Text("Up to date • \(date.formatted(date: .omitted, time: .shortened))")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .error:
+            Text("Check failed").font(.caption).foregroundStyle(.orange)
+        case .idle:
+            if let last = updater.lastCheckedDate {
+                Text("Checked \(last.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }

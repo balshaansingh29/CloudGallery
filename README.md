@@ -9,11 +9,33 @@
 <p>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%7C%2026%20Liquid%20Glass-007AFF?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 14+ & macOS 26 Liquid Glass" />
   <img src="https://img.shields.io/badge/Swift-5.9%2B%20Pure%20Native-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 5.9+" />
-  <img src="https://img.shields.io/badge/Dependencies-Zero-34C759?style=for-the-badge" alt="Zero Dependencies" />
-  <img src="https://img.shields.io/badge/Architecture-Stream--First-5856D6?style=for-the-badge" alt="Stream-First" />
+  <img src="https://img.shields.io/badge/Homebrew-Cask%20Ready-FBB040?style=for-the-badge&logo=homebrew&logoColor=black" alt="Homebrew Cask" />
+  <img src="https://img.shields.io/badge/Updates-In--App%20Auto--Install-34C759?style=for-the-badge" alt="In-App Auto-Install Updates" />
 </p>
 
-**[⚡ Quick Start](#-quick-start)** • **[✨ Features](#-whats-inside)** • **[☁️ Cloud Setup](#️-connecting-your-clouds)** • **[🔍 Search Magic](#-power-search-syntax)** • **[🏗️ Architecture](#️-architecture-blueprint)**
+**[🎬 Visual Tour](#-visual-tour)** • **[🍺 Homebrew & Quick Start](#-install--quick-start)** • **[✨ Features](#-whats-inside)** • **[☁️ Cloud Setup](#️-connecting-your-clouds)** • **[🔍 Search](#-power-search-syntax)** • **[🏗️ Architecture](#️-architecture-blueprint)**
+
+</div>
+
+---
+
+## 🎬 Visual Tour
+
+<div align="center">
+
+### 🎥 Watch Cloud Gallery in Action
+<a href="Design/promo.mp4">
+  <img src="Design/demo.gif" width="880" alt="Cloud Gallery Promo Video — Swipe, Peek, People, Places & Liquid Glass" />
+</a>
+
+*▶️ Auto-playing preview • [**Watch Full HD Video with Audio (`Design/promo.mp4`)**](Design/promo.mp4)*
+
+<br/>
+
+### 🖼️ Multi-Select Floating Liquid Glass Action Bar
+<img src="Design/screenshot.png" width="880" alt="Cloud Gallery Screenshot — Multi-Selection Floating Glass Bar" />
+
+*Timeline grid with sidebar Smart Albums, My Albums, and the floating glass action capsule (`Add to Album` • `Share` • `Export` • `Trash`).*
 
 </div>
 
@@ -23,9 +45,55 @@
 
 Most photo apps force a painful choice: **download gigabytes** of duplicates onto your SSD, or squint through sluggish web drives.
 
-**Cloud Gallery** bridges **OneDrive**, **Google Drive**, **Dropbox**, **iCloud Drive**, and **local Mac folders** into a single fluid SwiftUI timeline that feels right at home on macOS — complete with **Live Photo streaming**, **on-device Vision face grouping**, **clustered Places maps**, **lossless video trimming**, and **macOS 26 Liquid Glass**.
+**Cloud Gallery** bridges **OneDrive**, **Google Drive**, **Dropbox**, **iCloud Drive**, and **local Mac folders** into a single fluid SwiftUI timeline that feels right at home on macOS — complete with **Live Photo streaming**, **on-device Vision face grouping**, **clustered Places maps**, **lossless video trimming**, **macOS 26 Liquid Glass**, and **one-click in-app auto-updates**.
 
 > 🫧 **Stream, don't hoard.** Full-resolution photos load straight into RAM and vanish when you swipe past. Videos and Live Photos stream on demand via ranged `AVPlayer` requests over ephemeral sessions — **zero URL cache**, **zero surprise disk bloat**.
+
+---
+
+## 🍺 Install & Quick Start
+
+**Requirements:** macOS 14+ • Zero third-party Swift dependencies
+
+### 🍻 Option 1: Homebrew Cask *(Recommended)*
+
+```bash
+# Tap this repository and install Cloud Gallery
+brew tap balshaansingh29/cloudgallery https://github.com/balshaansingh29/CloudGallery
+brew install --cask --no-quarantine cloud-gallery
+```
+
+To upgrade via Homebrew later:
+```bash
+brew upgrade --cask cloud-gallery
+```
+
+### 🔄 Option 2: Direct In-App Auto-Update
+
+Already installed? Cloud Gallery checks GitHub Releases directly from **Cloud Gallery → Check for Updates…** or **Settings (`⌘,`) → About**:
+- 📡 Checks `releases/latest` automatically (or on demand)
+- 🔐 Downloads the DMG with live progress and verifies SHA-256 integrity
+- ⚡ Swaps `CloudGallery.app` in place and **relaunches automatically** — no manual DMG dragging
+
+*(Optional: enable **"Automatically download and install updates"** in **Settings → About** for hands-free updates.)*
+
+### 🛠️ Option 3: Build from Source
+
+```bash
+# 1️⃣ Run directly in Xcode
+open Package.swift   # Select "CloudGallery" scheme → ⌘R
+
+# 2️⃣ Or launch straight from Terminal
+swift run
+
+# 3️⃣ Build a signed .app bundle (compiles layered macOS 26 icon if Xcode 26 is present)
+./Scripts/build-app.sh && open CloudGallery.app
+
+# 4️⃣ Package a drag-to-Applications DMG
+./Scripts/make-dmg.sh
+```
+
+> 💡 **Instant Test Drive:** **Folder on this Mac** works out of the box with zero configuration — point it at any photo folder (or your already-synced OneDrive / Google Drive / Dropbox / iCloud Drive folder) to explore the full UI immediately.
 
 ---
 
@@ -71,33 +139,11 @@ Most photo apps force a painful choice: **download gigabytes** of duplicates ont
         <li>🧊 <b>Graceful Fallback</b> — automatic system blur materials on macOS 14–15</li>
         <li>🧲 <b>Interruptible Springs</b> — 1:1 swipe tracking, velocity-aware snap &amp; rubber-band edges</li>
         <li>👁️ <b>Force Touch / Space Peek</b> — instant large preview with arrow-key scrubbing</li>
-        <li>♿ <b>Accessibility Aware</b> — respects Reduce Motion &amp; Reduce Transparency</li>
+        <li>🚀 <b>Self-Updating</b> — built-in GitHub Releases downloader with SHA-256 verify &amp; auto-relaunch</li>
       </ul>
     </td>
   </tr>
 </table>
-
----
-
-## ⚡ Quick Start
-
-**Requirements:** macOS 14+ • Xcode 15+ (Swift 5.9+) • **Zero third-party packages**
-
-```bash
-# 1️⃣ Run directly in Xcode
-open Package.swift   # Select "CloudGallery" scheme → ⌘R
-
-# 2️⃣ Or launch straight from Terminal
-swift run
-
-# 3️⃣ Build a signed .app bundle (compiles layered macOS 26 icon if Xcode 26 is present)
-./Scripts/build-app.sh && open CloudGallery.app
-
-# 4️⃣ Package a drag-to-Applications DMG
-./Scripts/make-dmg.sh
-```
-
-> 💡 **Instant Test Drive:** **Folder on this Mac** works out of the box with zero configuration — point it at any photo folder (or your already-synced OneDrive / Google Drive / Dropbox / iCloud Drive folder) to explore the full UI immediately.
 
 ---
 
@@ -187,45 +233,59 @@ Combine plain keywords with live-suggested smart tokens right in the search bar:
 
 ## 🏗️ Architecture Blueprint
 
-Pure SwiftUI + `@Observable`, zero external packages, clean separation between providers, caching, intelligence, and glass UI:
+Pure SwiftUI + `@Observable`, zero external packages, clean separation between providers, caching, updater, intelligence, and glass UI:
 
 ```text
-Sources/CloudGallery/
-├── 🚀 App/
-│   └── CloudGalleryApp.swift       Entry point, macOS menus, keyboard shortcuts, Settings scene
-├── 🧠 Core/
-│   ├── Models.swift                Account, MediaItem, Album, CloudProvider protocol
-│   ├── Config.swift                OAuth endpoints, client ID lookup, app support paths
-│   ├── Auth.swift                  Keychain storage, PKCE sign-in, auto-refreshing TokenManager
-│   ├── HTTP.swift                  Authenticated client (401 refresh, 429/5xx backoff)
-│   ├── Caching.swift               Memory + bounded disk thumbnail cache, original streaming
-│   ├── LibraryStore.swift          @Observable brain: sync orchestration, indexing, persistence
-│   ├── Search.swift                Tokenized query parser & live filter engine
-│   ├── Insights.swift              On-device Vision face grouping & CLGeocoder city naming
-│   ├── Duplicates.swift            Zero-download duplicate detection & keeper suggestions
-│   ├── ImageEditing.swift          CoreImage photo pipeline & AVFoundation lossless video trim
-│   └── Sharing.swift               System Share Sheet & temporary export cleanup
-├── ☁️ Providers/
-│   ├── OneDriveProvider.swift      Microsoft Graph delta sync & streaming
-│   ├── GoogleDriveProvider.swift   Drive v3 changes feed & streaming
-│   ├── DropboxProvider.swift       Dropbox cursor sync & ranged streaming
-│   └── LocalFolderProvider.swift   Parallel local EXIF/GPS & synced-folder scanner
-└── 🪟 UI/
-    ├── ContentView.swift           Sidebar, Smart Albums, Places, People, Albums tree
-    ├── GalleryGridView.swift       Virtualized grid, drag-to-album, selection bar, keyboard nav
-    ├── ViewerView.swift            Full-size viewer, Live Photo playback, info inspector
-    ├── PeekView.swift              Space / Force Touch quick-look overlay
-    ├── Filmstrip.swift             Interactive scrubbing filmstrip
-    ├── PhotoEditor.swift           Non-destructive-feeling editor UI with before/after
-    ├── VideoTrim.swift             Lossless timeline trimmer
-    ├── PeopleViews.swift           Face clusters, rename & merge workflows
-    ├── PlacesMapView.swift         Clustered MapKit explorer
-    ├── DuplicatesView.swift        Side-by-side duplicate review & trash action
-    ├── AlbumMenu.swift             Album creation & assignment menus
-    ├── SourcesView.swift           One-click Mac folder discovery & OAuth sign-in
-    ├── SettingsView.swift          General, Appearance (Liquid Glass), Sources, People, Storage
-    ├── Glass.swift                 macOS 26 glassEffect + macOS 14–15 material fallback
-    └── Motion.swift                Fluid springs, rubber-banding, Reduce Motion support
+CloudGallery/
+├── 🍺 Casks/
+│   └── cloud-gallery.rb            Homebrew Cask definition (with livecheck & zap)
+├── 🎨 Design/
+│   ├── AppIcon.icon                Layered Icon Composer icon (Default/Dark/Clear/Tinted)
+│   ├── AppIcon-1024.png            Hero app icon PNG
+│   ├── screenshot.png              App screenshot
+│   ├── demo.gif                    Animated README preview
+│   └── promo.mp4                   Full HD promo video with audio
+├── 🛠️ Scripts/
+│   ├── build-app.sh                Release .app bundle builder + actool icon compiler
+│   └── make-dmg.sh                 DMG packager
+└── Sources/CloudGallery/
+    ├── 🚀 App/
+    │   └── CloudGalleryApp.swift   Entry point, macOS menus, update sheet, Settings scene
+    ├── 🧠 Core/
+    │   ├── Models.swift            Account, MediaItem, Album, CloudProvider protocol
+    │   ├── Config.swift            OAuth endpoints, client ID lookup, app support paths
+    │   ├── Auth.swift              Keychain storage, PKCE sign-in, auto-refreshing TokenManager
+    │   ├── HTTP.swift              Authenticated client (401 refresh, 429/5xx backoff)
+    │   ├── Caching.swift           Memory + bounded disk thumbnail cache, original streaming
+    │   ├── LibraryStore.swift      @Observable brain: sync orchestration, indexing, persistence
+    │   ├── Search.swift            Tokenized query parser & live filter engine
+    │   ├── Insights.swift          On-device Vision face grouping & CLGeocoder city naming
+    │   ├── Duplicates.swift        Zero-download duplicate detection & keeper suggestions
+    │   ├── ImageEditing.swift      CoreImage photo pipeline & AVFoundation lossless video trim
+    │   ├── Sharing.swift           System Share Sheet & temporary export cleanup
+    │   └── Updater.swift           GitHub Releases checker, SHA-256 verifier & auto-installer
+    ├── ☁️ Providers/
+    │   ├── OneDriveProvider.swift  Microsoft Graph delta sync & streaming
+    │   ├── GoogleDriveProvider.swift Drive v3 changes feed & streaming
+    │   ├── DropboxProvider.swift   Dropbox cursor sync & ranged streaming
+    │   └── LocalFolderProvider.swift Parallel local EXIF/GPS & synced-folder scanner
+    └── 🪟 UI/
+        ├── ContentView.swift       Sidebar, Smart Albums, Places, People, Albums tree
+        ├── GalleryGridView.swift   Virtualized grid, drag-to-album, selection bar, keyboard nav
+        ├── ViewerView.swift        Full-size viewer, Live Photo playback, info inspector
+        ├── PeekView.swift          Space / Force Touch quick-look overlay
+        ├── Filmstrip.swift         Interactive scrubbing filmstrip
+        ├── PhotoEditor.swift       Non-destructive-feeling editor UI with before/after
+        ├── VideoTrim.swift         Lossless timeline trimmer
+        ├── PeopleViews.swift       Face clusters, rename & merge workflows
+        ├── PlacesMapView.swift     Clustered MapKit explorer
+        ├── DuplicatesView.swift    Side-by-side duplicate review & trash action
+        ├── AlbumMenu.swift         Album creation & assignment menus
+        ├── SourcesView.swift       One-click Mac folder discovery & OAuth sign-in
+        ├── SettingsView.swift      General, Appearance (Liquid Glass), Sources, About & Updates
+        ├── UpdateView.swift        Interactive update sheet with progress & auto-relaunch
+        ├── Glass.swift             macOS 26 glassEffect + macOS 14–15 material fallback
+        └── Motion.swift            Fluid springs, rubber-banding, Reduce Motion support
 ```
 
 ### 🧩 Plugging In Another Cloud (S3, WebDAV, Box, Immich…)
@@ -240,8 +300,8 @@ Sources/CloudGallery/
 - **`Design/AppIcon.icon`** — layered **Icon Composer** artwork (soft cloud + mountain peaks over a blue gradient).
 - **macOS 26 Adaptive Appearances** — when built with Xcode 26, [`Scripts/build-app.sh`](Scripts/build-app.sh) compiles `AppIcon.icon` via `actool` into `Assets.car` for automatic **Default, Dark, Clear, and Tinted** icon themes.
 - **Universal Fallback** — older toolchains automatically bundle [`Resources/AppIcon.icns`](Resources/AppIcon.icns) (regenerable anytime with `python3 Design/make-icns.py`).
-- **GitHub Actions CI** — tagging `v*` (or dispatching manually) triggers [`.github/workflows/build-dmg.yml`](.github/workflows/build-dmg.yml) to build and upload `CloudGallery.dmg` as a release artifact.
-- *First launch note:* because `CloudGallery.app` is ad-hoc signed, right-click → **Open** on first launch.
+- **GitHub Actions CI** — tagging `v*` (or dispatching manually) triggers [`.github/workflows/build-dmg.yml`](.github/workflows/build-dmg.yml) to build `CloudGallery.dmg`, compute `CloudGallery.dmg.sha256`, and publish a GitHub Release automatically.
+- *First launch note:* because `CloudGallery.app` is ad-hoc signed, right-click → **Open** on first launch (or install via `brew install --cask --no-quarantine cloud-gallery`).
 
 ---
 

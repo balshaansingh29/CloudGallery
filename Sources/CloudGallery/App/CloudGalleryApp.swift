@@ -15,15 +15,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct CloudGalleryApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = LibraryStore()
+    @State private var updater = AppUpdater.shared
 
     var body: some Scene {
         WindowGroup("Cloud Gallery") {
+            @Bindable var bindableUpdater = updater
             ContentView()
                 .environment(store)
                 .frame(minWidth: 960, minHeight: 620)
-                .task { await store.load() }
+                .task {
+                    await store.load()
+                    await AppUpdater.shared.checkOnLaunchIfNeeded()
+                }
+                .sheet(isPresented: $bindableUpdater.showUpdateSheet) {
+                    UpdateSheetView(updater: updater)
+                }
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    Task { await updater.checkForUpdates(userInitiated: true) }
+                }
+            }
             CommandGroup(after: .newItem) {
                 Button("Add Source…") { store.showAddSource = true }
                     .keyboardShortcut("n", modifiers: [.command, .shift])

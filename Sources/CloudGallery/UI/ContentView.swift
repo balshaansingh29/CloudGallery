@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(LibraryStore.self) private var store
+    @State private var updater = AppUpdater.shared
     @State private var albumName = ""
 
     private var albumPromptTitle: String {
@@ -41,6 +42,23 @@ struct ContentView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                if updater.availableRelease != nil || updater.state.isBusy {
+                    Button {
+                        updater.showUpdateSheet = true
+                    } label: {
+                        if case .downloading(_, let progress) = updater.state {
+                            Label("\(Int((progress * 100).rounded()))%", systemImage: "arrow.down.circle")
+                                .monospacedDigit()
+                        } else if updater.state.isBusy {
+                            MinimalLoader(size: 14, lineWidth: 1.6)
+                        } else {
+                            Label("Update", systemImage: "arrow.down.circle.fill")
+                                .foregroundStyle(.tint)
+                        }
+                    }
+                    .help(updater.availableRelease.map { "Install \($0.title)" } ?? "Software Update")
+                }
+
                 Button { store.toggleSelectMode() } label: {
                     Label(store.selectMode ? "Done" : "Select",
                           systemImage: store.selectMode ? "checkmark.circle.fill" : "checkmark.circle")
