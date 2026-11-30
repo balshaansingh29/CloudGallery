@@ -42,7 +42,7 @@ enum UpdateState: Equatable {
 final class AppUpdater {
     static let shared = AppUpdater()
     static let repoSlug = "balshaansingh29/CloudGallery"
-    static let fallbackVersion = "1.1"
+    static let fallbackVersion = "1.1.1"
 
     var state: UpdateState = .idle
     var showUpdateSheet = false
@@ -398,16 +398,27 @@ final class AppUpdater {
             sleep 0.1
             i=$((i + 1))
         done
-        BACKUP="${DST}.backup.$$"
-        if [ -e "$DST" ]; then
-            mv "$DST" "$BACKUP" || exit 1
+        DST_DIR="$(dirname "$DST")"
+        STAGED="${DST_DIR}/.CloudGallery.app.new.$$"
+        BACKUP="${DST_DIR}/.CloudGallery.app.backup.$$"
+        rm -rf "$STAGED" "$BACKUP"
+        if ! /usr/bin/ditto "$SRC" "$STAGED"; then
+            rm -rf "$STAGED" "$WORK"
+            exit 1
         fi
-        if /usr/bin/ditto "$SRC" "$DST"; then
+        /usr/bin/xattr -dr com.apple.quarantine "$STAGED" 2>/dev/null || true
+        if [ -e "$DST" ]; then
+            if ! mv "$DST" "$BACKUP"; then
+                rm -rf "$STAGED" "$WORK"
+                exit 1
+            fi
+        fi
+        if mv "$STAGED" "$DST"; then
             rm -rf "$BACKUP"
-            /usr/bin/xattr -dr com.apple.quarantine "$DST" 2>/dev/null || true
             /usr/bin/open -n "$DST"
         else
-            [ -e "$BACKUP" ] && mv "$BACKUP" "$DST"
+            [ -e "$BACKUP" ] && [ ! -e "$DST" ] && mv "$BACKUP" "$DST"
+            rm -rf "$STAGED"
             exit 1
         fi
         rm -rf "$WORK"

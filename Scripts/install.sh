@@ -12,11 +12,13 @@ if [ ! -w "$DEST_DIR" ]; then
 fi
 
 TMP_DIR="$(mktemp -d)"
+STAGED_APP="$DEST_DIR/.CloudGallery.app.new.$$"
+BACKUP_APP="$DEST_DIR/.CloudGallery.app.backup.$$"
 cleanup() {
   if [ -d "$TMP_DIR/mount" ]; then
     hdiutil detach "$TMP_DIR/mount" -quiet -force >/dev/null 2>&1 || true
   fi
-  rm -rf "$TMP_DIR"
+  rm -rf "$TMP_DIR" "$STAGED_APP"
 }
 trap cleanup EXIT
 
@@ -70,10 +72,23 @@ if [ ! -d "$TMP_DIR/mount/$APP_NAME" ]; then
   exit 1
 fi
 
-echo "Installing to $DEST_DIR/$APP_NAME..."
-rm -rf "$DEST_DIR/$APP_NAME"
-ditto "$TMP_DIR/mount/$APP_NAME" "$DEST_DIR/$APP_NAME"
-xattr -dr com.apple.quarantine "$DEST_DIR/$APP_NAME" 2>/dev/null || true
+DEST_APP="$DEST_DIR/$APP_NAME"
+echo "Staging $APP_NAME in $DEST_DIR..."
+rm -rf "$STAGED_APP" "$BACKUP_APP"
+ditto "$TMP_DIR/mount/$APP_NAME" "$STAGED_APP"
+xattr -dr com.apple.quarantine "$STAGED_APP" 2>/dev/null || true
 
-echo "Installed Cloud Gallery ($TAG) to $DEST_DIR/$APP_NAME."
-echo "Launch with: open \"$DEST_DIR/$APP_NAME\""
+echo "Installing to $DEST_APP..."
+if [ -e "$DEST_APP" ]; then
+  mv "$DEST_APP" "$BACKUP_APP"
+fi
+if mv "$STAGED_APP" "$DEST_APP"; then
+  rm -rf "$BACKUP_APP"
+else
+  [ -e "$BACKUP_APP" ] && [ ! -e "$DEST_APP" ] && mv "$BACKUP_APP" "$DEST_APP"
+  echo "Error: Failed to install $APP_NAME." >&2
+  exit 1
+fi
+
+echo "Installed Cloud Gallery ($TAG) to $DEST_APP."
+echo "Launch with: open \"$DEST_APP\""

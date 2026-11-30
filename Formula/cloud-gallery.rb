@@ -63,14 +63,19 @@ class CloudGallery < Formula
     (bin/"cloud-gallery").write <<~SH
       #!/bin/bash
       SRC="#{opt_prefix}/CloudGallery.app"
-      DEST="/Applications/CloudGallery.app"
+      DEST_DIR="/Applications"
+      if [ ! -w "$DEST_DIR" ]; then
+        DEST_DIR="$HOME/Applications"
+        /bin/mkdir -p "$DEST_DIR"
+      fi
+      DEST="$DEST_DIR/CloudGallery.app"
       if [ ! -e "$DEST" ]; then
-        if [ -w "/Applications" ]; then
-          /usr/bin/ditto "$SRC" "$DEST"
+        STAGED="$DEST_DIR/.CloudGallery.app.new.$$"
+        /bin/rm -rf "$STAGED"
+        if /usr/bin/ditto "$SRC" "$STAGED"; then
+          /bin/mv "$STAGED" "$DEST" || /bin/rm -rf "$STAGED"
         else
-          /bin/mkdir -p "$HOME/Applications"
-          DEST="$HOME/Applications/CloudGallery.app"
-          [ -e "$DEST" ] || /usr/bin/ditto "$SRC" "$DEST"
+          /bin/rm -rf "$STAGED"
         fi
       fi
       exec /usr/bin/open -a "$DEST" "$@"
