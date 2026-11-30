@@ -62,20 +62,28 @@ class CloudGallery < Formula
 
     (bin/"cloud-gallery").write <<~SH
       #!/bin/bash
-      exec /usr/bin/open -a "#{opt_prefix}/CloudGallery.app" "$@"
+      SRC="#{opt_prefix}/CloudGallery.app"
+      DEST="/Applications/CloudGallery.app"
+      if [ ! -e "$DEST" ]; then
+        if [ -w "/Applications" ]; then
+          /usr/bin/ditto "$SRC" "$DEST"
+        else
+          /bin/mkdir -p "$HOME/Applications"
+          DEST="$HOME/Applications/CloudGallery.app"
+          [ -e "$DEST" ] || /usr/bin/ditto "$SRC" "$DEST"
+        fi
+      fi
+      exec /usr/bin/open -a "$DEST" "$@"
     SH
   end
 
   def caveats
     <<~EOS
-      CloudGallery.app was installed into:
+      CloudGallery.app was built into:
         #{opt_prefix}/CloudGallery.app
 
-      To launch from Terminal:
-        cloud-gallery
-
-      To also link it into /Applications:
-        ln -sf "#{opt_prefix}/CloudGallery.app" /Applications/CloudGallery.app
+      To copy it into /Applications right away (done automatically on first `cloud-gallery` launch):
+        ditto "#{opt_prefix}/CloudGallery.app" /Applications/CloudGallery.app
     EOS
   end
 

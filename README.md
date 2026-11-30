@@ -47,15 +47,15 @@ Downloads the latest DMG from GitHub Releases, verifies the SHA-256 checksum, in
 curl -fsSL https://raw.githubusercontent.com/balshaansingh29/CloudGallery/main/Scripts/install.sh | bash
 ```
 
-### 🍺 Option 2: Homebrew Formula *(One-Liner — Builds from Source, Includes `cloud-gallery` CLI)*
+### 🍺 Option 2: Homebrew Formula *(One-Liner — Builds from Source → `/Applications` + `cloud-gallery` CLI)*
 
 ```bash
-brew tap balshaansingh29/tap && brew trust balshaansingh29/tap && brew install --formula balshaansingh29/tap/cloud-gallery
+brew tap balshaansingh29/tap && brew trust balshaansingh29/tap && brew install --formula balshaansingh29/tap/cloud-gallery && ditto "$(brew --prefix)/opt/cloud-gallery/CloudGallery.app" /Applications/CloudGallery.app
 ```
 
-Launch anytime from Terminal with `cloud-gallery` (or link into `/Applications` as shown in caveats).
+Installs into `/Applications/CloudGallery.app` and links `cloud-gallery` in your `PATH` (also copies into `/Applications` automatically on first `cloud-gallery` launch if missing).
 
-### 🍻 Option 3: Homebrew Cask *(One-Liner — Pre-Built DMG)*
+### 🍻 Option 3: Homebrew Cask *(One-Liner — Pre-Built DMG → `/Applications`)*
 
 ```bash
 brew tap balshaansingh29/tap && brew trust balshaansingh29/tap && brew install --cask --no-quarantine balshaansingh29/tap/cloud-gallery
