@@ -6,6 +6,7 @@ struct DuplicatesView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var keep: [String: String] = [:]          // group id → item id to keep
     @State private var pending: [MediaItem] = []
+    @State private var showConfirm = false
 
     private func keeper(_ group: DuplicateGroup) -> String { keep[group.id] ?? group.items[0].id }
     private func extras(_ group: DuplicateGroup) -> [MediaItem] { group.items.filter { $0.id != keeper(group) } }
@@ -25,8 +26,11 @@ struct DuplicatesView: View {
                 }
                 Spacer()
                 if store.isScanningDuplicates { MinimalLoader(size: 16, lineWidth: 1.8) }
-                Button("Trash All Extras…") { pending = allExtras }
-                    .disabled(allExtras.isEmpty)
+                Button("Trash All Extras…") {
+                    pending = allExtras
+                    showConfirm = true
+                }
+                .disabled(allExtras.isEmpty || store.isDeleting)
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
             .padding(18)
@@ -47,20 +51,31 @@ struct DuplicatesView: View {
             }
         }
         .frame(minWidth: 640, minHeight: 520)
+        .overlay(alignment: .top) {
+            if let message = store.busyMessage {
+                BusyBanner(message: message, progress: store.busyProgress)
+                    .padding(.top, 12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.fluid, value: store.busyMessage == nil)
         .task { store.scanDuplicates() }
         .confirmationDialog("Move \(pending.count) \(pending.count == 1 ? "item" : "items") to the Trash?",
-                            isPresented: Binding(get: { !pending.isEmpty }, set: { if !$0 { pending = [] } }),
+                            isPresented: $showConfirm,
                             titleVisibility: .visible) {
             Button("Move to Trash", role: .destructive) {
                 let items = pending
                 pending = []
+                showConfirm = false
                 Task {
-                    store.pendingDeletion = items
-                    await store.deletePending()
+                    await store.deletePending(items)
                     store.scanDuplicates()
                 }
             }
-            Button("Cancel", role: .cancel) { pending = [] }
+            Button("Cancel", role: .cancel) {
+                pending = []
+                showConfirm = false
+            }
         } message: {
             Text("The copy marked Keep stays. Trashed files can be restored from the Trash.")
         }
@@ -81,7 +96,9 @@ struct DuplicatesView: View {
                 Spacer()
                 Button("Trash \(extras(group).count) Extra\(extras(group).count == 1 ? "" : "s")…") {
                     pending = extras(group)
+                    showConfirm = true
                 }
+                .disabled(store.isDeleting)
                 .controlSize(.small)
             }
         }

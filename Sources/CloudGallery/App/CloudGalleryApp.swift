@@ -56,12 +56,14 @@ struct CloudGalleryApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = LibraryStore()
     @State private var updater = AppUpdater.shared
+    @State private var accent = SystemAccent.shared
 
     var body: some Scene {
         WindowGroup("Cloud Gallery") {
             @Bindable var bindableUpdater = updater
             ContentView()
                 .environment(store)
+                .tint(accent.color)
                 .frame(minWidth: 960, minHeight: 620)
                 .task {
                     await store.load()
@@ -69,6 +71,7 @@ struct CloudGalleryApp: App {
                 }
                 .sheet(isPresented: $bindableUpdater.showUpdateSheet) {
                     UpdateSheetView(updater: updater)
+                        .tint(accent.color)
                 }
         }
         .commands {
@@ -86,7 +89,7 @@ struct CloudGalleryApp: App {
                     .keyboardShortcut("a", modifiers: [.command, .option])
                 Button("Move to Trash") { store.requestDelete(store.selectedItems) }
                     .keyboardShortcut(.delete, modifiers: .command)
-                    .disabled(store.selectedIDs.isEmpty)
+                    .disabled(store.selectedIDs.isEmpty || store.isDeleting)
             }
             CommandGroup(after: .importExport) {
                 Button("Export Selected…") {
@@ -117,6 +120,7 @@ struct CloudGalleryApp: App {
         Settings {
             SettingsView()
                 .environment(store)
+                .tint(accent.color)
         }
     }
 }

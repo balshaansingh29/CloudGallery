@@ -90,6 +90,7 @@ private struct ClusterPin: View {
     let first: MediaItem
     let count: Int
     let account: Account?
+    @State private var accent = SystemAccent.shared
     @State private var image: NSImage?
 
     var body: some View {
@@ -107,7 +108,7 @@ private struct ClusterPin: View {
                 Text("\(count)")
                     .font(.caption2.weight(.bold)).monospacedDigit()
                     .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(Color.accentColor, in: Capsule())
+                    .background(accent.color, in: Capsule())
                     .foregroundStyle(.white)
                     .offset(x: 8, y: -8)
             }

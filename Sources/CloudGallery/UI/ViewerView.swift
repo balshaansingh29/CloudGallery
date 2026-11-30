@@ -17,6 +17,10 @@ struct ViewerView: View {
     @State private var showInfo = false
     @State private var livePlayer: AVPlayer?
     @State private var isPlayingLive = false
+    @State private var showFilmstrip = true
+    @State private var pointerInBottomZone = false
+    @State private var filmstripHideTask: Task<Void, Never>?
+    @State private var mouseMonitor: Any?
     @FocusState private var focused: Bool
 
     /// Follows the pointer 1:1, except past the first/last photo or when pulling up, where it resists.
@@ -41,7 +45,7 @@ struct ViewerView: View {
                         Image(nsImage: image)
                             .resizable()
                             .scaledToFit()
-                            .padding(EdgeInsets(top: 24, leading: 24, bottom: 100, trailing: 24))
+                            .padding(EdgeInsets(top: 24, leading: 24, bottom: 28, trailing: 24))
                             .id(item.id)
                             .transition(.asymmetric(
                                 insertion: .move(edge: store.stepDirection > 0 ? .trailing : .leading).combined(with: .opacity),
@@ -55,7 +59,7 @@ struct ViewerView: View {
                     }
                     if isPlayingLive, let livePlayer {
                         LivePlayerView(player: livePlayer)
-                            .padding(EdgeInsets(top: 24, leading: 24, bottom: 100, trailing: 24))
+                            .padding(EdgeInsets(top: 24, leading: 24, bottom: 28, trailing: 24))
                             .allowsHitTesting(false)
                             .transition(.opacity)
                     }
@@ -110,11 +114,15 @@ struct ViewerView: View {
                 Spacer()
             }
 
-            VStack {
+            VStack(spacing: 0) {
                 Spacer()
                 FilmstripView()
                     .padding(.bottom, 14)
+                    .offset(y: showFilmstrip ? 0 : 96)
+                    .opacity(showFilmstrip ? 1 : 0)
+                    .allowsHitTesting(showFilmstrip)
             }
+            .animation(.fluid, value: showFilmstrip)
 
             HStack {
                 navButton(symbol: "chevron.left", delta: -1)
@@ -138,8 +146,30 @@ struct ViewerView: View {
         .animation(.easeInOut(duration: 0.15), value: isPlayingLive)
         .animation(.easeOut(duration: 0.2), value: isLoading)
         .task(id: item.id + "|" + (item.versionTag ?? "")) { await load() }
-        .onAppear { focused = true; installScrollMonitor() }
-        .onDisappear { player?.pause(); livePlayer?.pause(); removeScrollMonitor() }
+        .onAppear {
+            focused = true
+            installScrollMonitor()
+            installMouseMonitor()
+            showFilmstrip = true
+            scheduleFilmstripAutoHide(delay: 2.2)
+        }
+        .onDisappear {
+            player?.pause()
+            livePlayer?.pause()
+            filmstripHideTask?.cancel()
+            filmstripHideTask = nil
+            store.pointerOverFilmstrip = false
+            removeScrollMonitor()
+            removeMouseMonitor()
+        }
+        .onChange(of: store.pointerOverFilmstrip) { _, over in
+            if over {
+                cancelFilmstripAutoHide()
+                if !showFilmstrip { withAnimation(.fluid) { showFilmstrip = true } }
+            } else if !pointerInBottomZone {
+                scheduleFilmstripAutoHide(delay: 1.2)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
             if let finished = note.object as? AVPlayerItem, finished === livePlayer?.currentItem {
                 isPlayingLive = false
@@ -258,6 +288,7 @@ struct ViewerView: View {
                     Button { store.requestDelete([item]) } label: {
                         Image(systemName: "trash")
                     }
+                    .disabled(store.isDeleting)
                     .help("Move to Trash")
 
                     Button { showInfo.toggle() } label: {
@@ -317,6 +348,54 @@ struct ViewerView: View {
 
     private func removeScrollMonitor() {
         if let m = scrollMonitor { NSEvent.removeMonitor(m); scrollMonitor = nil }
+    }
+
+    private func installMouseMonitor() {
+        guard mouseMonitor == nil else { return }
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { event in
+            guard store.editingItemID == nil,
+                  let window = event.window ?? NSApp.keyWindow,
+                  window === NSApp.keyWindow,
+                  let contentView = window.contentView else { return event }
+            let pt = contentView.convert(event.locationInWindow, from: nil)
+            let distFromBottom = contentView.isFlipped ? (contentView.bounds.height - pt.y) : pt.y
+            let hotHeight: CGFloat = showFilmstrip ? 120 : 88
+            let inZone = pt.x >= 0 && pt.x <= contentView.bounds.width
+                && distFromBottom >= 0 && distFromBottom <= hotHeight
+            if inZone {
+                pointerInBottomZone = true
+                cancelFilmstripAutoHide()
+                if !showFilmstrip { withAnimation(.fluid) { showFilmstrip = true } }
+            } else if pointerInBottomZone {
+                pointerInBottomZone = false
+                if !store.pointerOverFilmstrip {
+                    scheduleFilmstripAutoHide(delay: 1.2)
+                }
+            }
+            return event
+        }
+    }
+
+    private func removeMouseMonitor() {
+        if let m = mouseMonitor { NSEvent.removeMonitor(m); mouseMonitor = nil }
+    }
+
+    private func cancelFilmstripAutoHide() {
+        filmstripHideTask?.cancel()
+        filmstripHideTask = nil
+    }
+
+    private func scheduleFilmstripAutoHide(delay: TimeInterval) {
+        cancelFilmstripAutoHide()
+        filmstripHideTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            guard !store.pointerOverFilmstrip, !pointerInBottomZone else { return }
+            withAnimation(.fluid) {
+                showFilmstrip = false
+            }
+            store.pointerOverFilmstrip = false
+        }
     }
 
     private func navButton(symbol: String, delta: Int) -> some View {

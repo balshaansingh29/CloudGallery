@@ -46,16 +46,20 @@ enum ShareExport {
 
     private static func copy(_ items: [MediaItem], into folder: URL, store: LibraryStore, label: String) async -> [String] {
         var failures: [String] = []
+        let total = items.count
         for (i, item) in items.enumerated() {
-            store.busyMessage = items.count == 1 ? "\(label)…" : "\(label) \(i + 1) of \(items.count)…"
+            store.busyMessage = total == 1 ? "\(label)…" : "\(label) \(i + 1) of \(total)…"
+            store.busyProgress = Double(i) / Double(total)
             guard let account = store.account(for: item) else { continue }
             do {
                 try await MediaLoader.shared.save(item, account: account, to: uniqueURL(item.name, in: folder))
             } catch {
                 failures.append("\(item.name): \(error.localizedDescription)")
             }
+            store.busyProgress = Double(i + 1) / Double(total)
         }
         store.busyMessage = nil
+        store.busyProgress = nil
         if !failures.isEmpty { store.operationError = failures.prefix(3).joined(separator: "\n") }
         return failures
     }

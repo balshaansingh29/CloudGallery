@@ -36,15 +36,17 @@ func rubberBand(_ offset: CGFloat, limit: CGFloat = 140) -> CGFloat {
 struct MinimalLoader: View {
     var size: CGFloat = 22
     var lineWidth: CGFloat = 2
-    var color: Color = .accentColor
+    var color: Color? = nil
+    @State private var accent = SystemAccent.shared
 
     var body: some View {
+        let activeColor = color ?? accent.color
         TimelineView(.animation) { context in
             let t = context.date.timeIntervalSinceReferenceDate
             let sweep = 0.12 + 0.55 * (0.5 + 0.5 * sin(t * 2.6))      // arc grows and shrinks
             Circle()
                 .trim(from: 0, to: sweep)
-                .stroke(color.opacity(0.85), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .stroke(activeColor.opacity(0.85), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(t * 280))
                 .frame(width: size, height: size)
         }

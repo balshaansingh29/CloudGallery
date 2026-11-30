@@ -1,4 +1,129 @@
+import AppKit
 import SwiftUI
+
+/// Tracks macOS System Settings → Appearance → Accent color and updates immediately when it changes.
+@MainActor
+@Observable
+final class SystemAccent {
+    static let shared = SystemAccent()
+
+    private(set) var color: Color
+    private(set) var isMulticolor: Bool
+    private(set) var label: String
+    private(set) var revision = 0
+    @ObservationIgnored private var lastSignature: String
+    @ObservationIgnored private var appearanceObs: NSKeyValueObservation?
+
+    private init() {
+        let state = Self.readCurrent()
+        self.lastSignature = state.signature
+        self.color = state.color
+        self.isMulticolor = state.isMulticolor
+        self.label = state.label
+
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: NSColor.systemColorsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+        nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+
+        let dnc = DistributedNotificationCenter.default()
+        for name in ["AppleColorPreferencesChangedNotification", "AppleAquaColorVariantChanged"] {
+            dnc.addObserver(
+                self,
+                selector: #selector(handleColorNotification),
+                name: Notification.Name(name),
+                object: nil,
+                suspensionBehavior: .deliverImmediately
+            )
+        }
+
+        appearanceObs = NSApplication.shared.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    @objc private func handleColorNotification() {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            self?.refresh(force: true)
+        }
+    }
+
+    func refresh(force: Bool = false) {
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication)
+        CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        let state = Self.readCurrent()
+        guard force || state.signature != lastSignature else { return }
+        lastSignature = state.signature
+        label = state.label
+        isMulticolor = state.isMulticolor
+        color = state.color
+        revision &+= 1
+    }
+
+    private struct ResolvedState {
+        let color: Color
+        let isMulticolor: Bool
+        let label: String
+        let signature: String
+    }
+
+    private static func readCurrent() -> ResolvedState {
+        let isDark = (NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing())
+            .bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+        let rawCode = (CFPreferencesCopyAppValue("AppleAccentColor" as CFString, kCFPreferencesAnyApplication)
+            ?? CFPreferencesCopyValue("AppleAccentColor" as CFString, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)) as? NSNumber
+        let code = rawCode?.intValue
+
+        if let code, let pair = srgbPair(forAppleAccent: code) {
+            let rgb = isDark ? pair.dark : pair.light
+            let c = Color(.sRGB, red: rgb.0, green: rgb.1, blue: rgb.2, opacity: 1)
+            return ResolvedState(
+                color: c,
+                isMulticolor: false,
+                label: pair.name,
+                signature: "code:\(code)|dark:\(isDark)"
+            )
+        }
+
+        // Multicolor / unset: never read AppKit's cached controlAccentColor (which retains a prior
+        // solid color in-process); resolve SwiftUI's native multicolor accent explicitly so .tint()
+        // doesn't fall back to AppKit's cached solid color either.
+        var env = EnvironmentValues()
+        env.colorScheme = isDark ? .dark : .light
+        let resolved = Color.accentColor.resolve(in: env)
+        return ResolvedState(
+            color: Color(
+                .sRGB,
+                red: Double(resolved.red),
+                green: Double(resolved.green),
+                blue: Double(resolved.blue),
+                opacity: Double(resolved.opacity)
+            ),
+            isMulticolor: true,
+            label: "Multicolor",
+            signature: "multicolor|dark:\(isDark)"
+        )
+    }
+
+    private static func srgbPair(forAppleAccent code: Int) -> (name: String, light: (Double, Double, Double), dark: (Double, Double, Double))? {
+        switch code {
+        case -1: return ("Graphite", (0.596, 0.596, 0.596), (0.549, 0.549, 0.549))
+        case 0:  return ("Red",      (0.878, 0.220, 0.243), (1.000, 0.322, 0.341))
+        case 1:  return ("Orange",   (0.969, 0.510, 0.106), (0.969, 0.510, 0.106))
+        case 2:  return ("Yellow",   (1.000, 0.780, 0.149), (1.000, 0.776, 0.000))
+        case 3:  return ("Green",    (0.384, 0.729, 0.275), (0.384, 0.729, 0.275))
+        case 4:  return ("Blue",     (0.000, 0.478, 1.000), (0.000, 0.478, 1.000))
+        case 5:  return ("Purple",   (0.584, 0.239, 0.588), (0.647, 0.314, 0.655))
+        case 6:  return ("Pink",     (0.969, 0.310, 0.620), (0.969, 0.310, 0.620))
+        default: return nil
+        }
+    }
+}
 
 // Liquid Glass (macOS 26+). The SDK-26 calls are compiled only with Swift 6.2+ (Xcode 26) and used
 // only at runtime on macOS 26; everywhere else the same views fall back to system materials.
@@ -7,6 +132,7 @@ import SwiftUI
 struct GlassSurface<S: Shape>: ViewModifier {
     let shape: S
     let interactive: Bool
+    @State private var accent = SystemAccent.shared
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     /// 0 = clear and light, 1 = frosted with a strong accent tint (Settings → Appearance).
     @AppStorage("glassIntensity") private var intensity = 0.5
@@ -40,7 +166,7 @@ struct GlassSurface<S: Shape>: ViewModifier {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let base: Glass = intensity < 0.2 ? .clear : .regular
-            let styled = tintOpacity > 0 ? base.tint(Color.accentColor.opacity(tintOpacity)) : base
+            let styled = tintOpacity > 0 ? base.tint(accent.color.opacity(tintOpacity)) : base
             content.glassEffect(interactive ? styled.interactive() : styled, in: shape)
         } else {
             fallback(content)
@@ -53,7 +179,7 @@ struct GlassSurface<S: Shape>: ViewModifier {
     private func fallback(_ content: Content) -> some View {
         content
             .background(material, in: shape)
-            .background(shape.fill(Color.accentColor.opacity(tintOpacity * 0.6)))
+            .background(shape.fill(accent.color.opacity(tintOpacity * 0.6)))
             .overlay(shape.stroke(Color.white.opacity(0.12 + 0.1 * intensity), lineWidth: 0.5))
     }
 }

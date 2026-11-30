@@ -3,6 +3,8 @@ import SwiftUI
 
 /// The Settings window (⌘,): General, Appearance, Sources and About.
 struct SettingsView: View {
+    @State private var accent = SystemAccent.shared
+
     var body: some View {
         TabView {
             GeneralSettings()
@@ -14,7 +16,9 @@ struct SettingsView: View {
             AboutSettings()
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
+        .tint(accent.color)
         .frame(width: 600, height: 580)
+        .onAppear { accent.refresh() }
     }
 }
 
@@ -83,6 +87,7 @@ private struct AppearanceSettings: View {
     @AppStorage("glassTint") private var glassTint = true
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @State private var accent = SystemAccent.shared
 
     var body: some View {
         Form {
@@ -98,18 +103,38 @@ private struct AppearanceSettings: View {
 
             Section("Accent color") {
                 LabeledContent {
-                    Button("Open System Settings…") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.Appearance-Settings.extension") {
-                            NSWorkspace.shared.open(url)
+                    HStack(spacing: 8) {
+                        Button {
+                            accent.refresh(force: true)
+                        } label: {
+                            Label("Update", systemImage: "arrow.clockwise")
+                        }
+                        .help("Refresh accent color from macOS System Settings")
+
+                        Button("Open System Settings…") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Appearance-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
                         }
                     }
                 } label: {
                     HStack(spacing: 8) {
-                        Circle().fill(Color.accentColor).frame(width: 14, height: 14)
-                        Text("Matches your Mac")
+                        if accent.isMulticolor {
+                            Circle()
+                                .fill(
+                                    AngularGradient(
+                                        colors: [.red, .orange, .yellow, .green, .blue, .purple, .pink, .red],
+                                        center: .center
+                                    )
+                                )
+                                .frame(width: 14, height: 14)
+                        } else {
+                            Circle().fill(accent.color).frame(width: 14, height: 14)
+                        }
+                        Text("Matches your Mac (\(accent.label))")
                     }
                 }
-                Text("Selection, buttons, loaders and glass tint follow the accent color chosen in System Settings → Appearance, and update right away when you change it.")
+                Text("Selection, buttons, loaders and glass tint follow the accent color chosen in System Settings → Appearance. Click Update to re-sync immediately.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 

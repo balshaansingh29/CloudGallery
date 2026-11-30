@@ -331,6 +331,7 @@ final class LibraryStore {
     /// +1 when the viewer moved forward, -1 backward; drives the slide direction.
     private(set) var stepDirection = 1
     var pendingDeletion: [MediaItem] = []
+    var showDeleteConfirmation = false
     private(set) var peekItemID: String?
     /// While on, clicking a photo toggles it in the selection (shown with check circles).
     private(set) var selectMode = false
@@ -339,6 +340,8 @@ final class LibraryStore {
     var showAddSource = false
     var showDuplicates = false
     var busyMessage: String?
+    var busyProgress: Double?
+    private(set) var isDeleting = false
     var albumPrompt: AlbumPrompt?
     private(set) var userAlbums: [UserAlbum] = []
     private(set) var duplicateGroups: [DuplicateGroup] = []
@@ -384,6 +387,7 @@ final class LibraryStore {
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var autoSyncTask: Task<Void, Never>?
     @ObservationIgnored private var lastCloudSync = Date.distantPast
+    @ObservationIgnored private var recentlyDeletedIDs: Set<String> = []
 
     // MARK: Derived helpers
 
@@ -496,7 +500,7 @@ final class LibraryStore {
     }
 
     /// Items changed: recompute the library-wide index (Live Photo pairs, albums, counts), then the view.
-    func rebuild() {
+    func rebuild(refreshInsightsNow: Bool = false) {
         indexGeneration += 1
         let gen = indexGeneration
         let items = Array(itemsByID.values)
@@ -512,7 +516,14 @@ final class LibraryStore {
                 self.albums = index.albums
                 self.liveMap = index.liveMap
                 self.refilter()
-                self.scheduleInsights()
+                if refreshInsightsNow {
+                    Task {
+                        await self.applyPeople()
+                        await self.applyPlaces()
+                    }
+                } else {
+                    self.scheduleInsights()
+                }
             }
         }
     }
@@ -637,7 +648,7 @@ final class LibraryStore {
     }
 
     private func apply(_ batch: SyncBatch, accountID: String) {
-        for item in batch.upserts { itemsByID[item.id] = item }
+        for item in batch.upserts where !recentlyDeletedIDs.contains(item.id) { itemsByID[item.id] = item }
         for rid in batch.deletedRemoteIDs {
             itemsByID[MediaItem.makeID(accountID: accountID, remoteID: rid)] = nil
         }
@@ -1170,70 +1181,145 @@ final class LibraryStore {
     // MARK: Deleting
 
     func requestDelete(_ items: [MediaItem]) {
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty, !isDeleting else { return }
         if UserDefaults.standard.object(forKey: "confirmBeforeTrash") as? Bool ?? true {
             pendingDeletion = items
+            showDeleteConfirmation = true
         } else {
             Task { await deletePending(items) }
         }
     }
 
+    func confirmPendingDeletion() {
+        let items = pendingDeletion
+        pendingDeletion = []
+        showDeleteConfirmation = false
+        guard !items.isEmpty else { return }
+        Task { await deletePending(items) }
+    }
+
+    func cancelPendingDeletion() {
+        pendingDeletion = []
+        showDeleteConfirmation = false
+    }
+
     func deletePending(_ override: [MediaItem]? = nil) async {
         let items = override ?? pendingDeletion
         pendingDeletion = []
-        var failures: [String] = []
-        var removed = Set<String>()
+        showDeleteConfirmation = false
+        guard !items.isEmpty, !isDeleting else { return }
 
-        // If the viewer is open on a deleted item, move to a neighbour that survives.
-        var nextViewer: String?
-        if let vid = viewerItemID, items.contains(where: { $0.id == vid }), let cur = itemsByID[vid] {
-            let gone = Set(items.map(\.id))
+        isDeleting = true
+        let total = items.count
+        busyMessage = total == 1 ? "Moving “\(items[0].name)” to Trash…" : "Moving \(total) items to Trash…"
+        busyProgress = 0
+        defer {
+            isDeleting = false
+            busyMessage = nil
+            busyProgress = nil
+            recentlyDeletedIDs.removeAll()
+        }
+        await Task.yield()
+
+        var failures: [String] = []
+        var anyRemoved = false
+        let gone = Set(items.map(\.id))
+
+        func nextSurviving(from item: MediaItem, excluding removed: Set<String>) -> String? {
             var d = 1
-            while d < flat.count, nextViewer == nil {
-                if let n = neighbor(of: cur, delta: d), !gone.contains(n.id) { nextViewer = n.id }
-                else if let p = neighbor(of: cur, delta: -d), !gone.contains(p.id) { nextViewer = p.id }
+            while d < flat.count {
+                if let n = neighbor(of: item, delta: d), !gone.contains(n.id), !removed.contains(n.id) { return n.id }
+                if let p = neighbor(of: item, delta: -d), !gone.contains(p.id), !removed.contains(p.id) { return p.id }
                 d += 1
             }
+            return nil
         }
 
-        for item in items {
-            guard let account = account(for: item) else { continue }
+        for (i, item) in items.enumerated() {
+            busyMessage = total == 1
+                ? "Moving “\(item.name)” to Trash…"
+                : "Moving to Trash (\(i + 1) of \(total))…"
+            busyProgress = Double(i) / Double(total)
+
+            if recentlyDeletedIDs.contains(item.id) {
+                busyProgress = Double(i + 1) / Double(total)
+                continue
+            }
+            guard let account = account(for: item) else {
+                failures.append("\(item.name): Source is no longer connected.")
+                busyProgress = Double(i + 1) / Double(total)
+                continue
+            }
             let provider = Providers.make(account.kind)
             do {
                 try await provider.delete(item, account: account)
-                removed.insert(item.id)
-                if let clip = liveMap[item.id] {      // a Live Photo's motion clip goes with it
+                var batchRemoved: Set<String> = [item.id]
+                if let clip = liveMap[item.id], !recentlyDeletedIDs.contains(clip.id) {      // a Live Photo's motion clip goes with it
                     try? await provider.delete(clip, account: account)
-                    removed.insert(clip.id)
+                    batchRemoved.insert(clip.id)
                 }
+                recentlyDeletedIDs.formUnion(batchRemoved)
+                anyRemoved = true
+                removeDeletedFromUI(batchRemoved, nextSurviving: { cur in
+                    nextSurviving(from: cur, excluding: recentlyDeletedIDs)
+                })
             } catch {
                 failures.append("\(item.name): \(error.localizedDescription)")
             }
+            busyProgress = Double(i + 1) / Double(total)
         }
 
-        // Update the screen right away (optimistically) instead of waiting for the background rebuild.
+        if anyRemoved {
+            rebuild(refreshInsightsNow: true)
+            scheduleSave()
+        }
+        if !failures.isEmpty {
+            operationError = failures.prefix(3).joined(separator: "\n")
+                + (failures.count > 3 ? "\n…and \(failures.count - 3) more." : "")
+        }
+    }
+
+    private func removeDeletedFromUI(_ removed: Set<String>, nextSurviving: (MediaItem) -> String?) {
+        let nextViewer: String? = viewerItemID.flatMap { vid in
+            removed.contains(vid) ? itemsByID[vid].flatMap(nextSurviving) : nil
+        }
+        let nextPeek: String? = peekItemID.flatMap { pid in
+            removed.contains(pid) ? itemsByID[pid].flatMap(nextSurviving) : nil
+        }
+
         stepDirection = 1
         withAnimation(.fluid) {
             for id in removed {
-                itemsByID[id] = nil
+                if let goneItem = itemsByID.removeValue(forKey: id) {
+                    if counts.total > 0 { counts.total -= 1 }
+                    switch goneItem.kind {
+                    case .photo: if counts.photos > 0 { counts.photos -= 1 }
+                    case .video: if counts.videos > 0 { counts.videos -= 1 }
+                    }
+                    if goneItem.latitude != nil, counts.located > 0 { counts.located -= 1 }
+                }
                 favorites.remove(id)
                 selectedIDs.remove(id)
+                liveMap[id] = nil
             }
             for i in userAlbums.indices { userAlbums[i].itemIDs.removeAll { removed.contains($0) } }
+            for key in peopleMembers.keys { peopleMembers[key]?.subtract(removed) }
+            for key in placeMembers.keys { placeMembers[key]?.subtract(removed) }
             if let s = selectedID, removed.contains(s) { selectedID = nil }
-            if let vid = viewerItemID, removed.contains(vid) { viewerItemID = nextViewer }
+            if let c = cursorID, removed.contains(c) { cursorID = nil }
+            if let vid = viewerItemID, removed.contains(vid) {
+                viewerItemID = nextViewer
+                selectedID = nextViewer
+                cursorID = nextViewer
+                selectedIDs = nextViewer.map { [$0] } ?? []
+            }
+            if let pid = peekItemID, removed.contains(pid) { peekItemID = nextPeek }
             if let e = editingItemID, removed.contains(e) { editingItemID = nil }
             sections = sections.compactMap { sec in
                 let kept = sec.items.filter { !removed.contains($0.id) }
                 return kept.isEmpty ? nil : MediaSection(id: sec.id, title: sec.title, items: kept)
             }
             flat = flat.filter { !removed.contains($0.id) }
-            for id in removed { liveMap[id] = nil }
-        }
-        if !removed.isEmpty { rebuild(); scheduleSave() }
-        if !failures.isEmpty {
-            operationError = failures.prefix(3).joined(separator: "\n")
-                + (failures.count > 3 ? "\n…and \(failures.count - 3) more." : "")
         }
     }
 

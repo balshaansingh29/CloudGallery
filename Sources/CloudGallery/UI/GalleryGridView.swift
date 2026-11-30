@@ -222,6 +222,7 @@ struct GridCell: View {
     var selectMode = false
     var cornerRadius: Double = 0
     @Environment(LibraryStore.self) private var store
+    @State private var accent = SystemAccent.shared
     @State private var image: NSImage?
     @State private var hovering = false
 
@@ -242,7 +243,7 @@ struct GridCell: View {
                         .font(.title3)
                         .symbolRenderingMode(isSelected ? .palette : .monochrome)
                         .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.9),
-                                         isSelected ? Color.accentColor : Color.white.opacity(0.9))
+                                         isSelected ? accent.color : Color.white.opacity(0.9))
                         .shadow(color: .black.opacity(0.45), radius: 2)
                         .padding(7)
                         .transition(.scale(scale: 0.5).combined(with: .opacity))
@@ -257,7 +258,7 @@ struct GridCell: View {
             .scaleEffect(isSelected ? 0.93 : 1)
             .overlay {
                 RoundedRectangle(cornerRadius: radius + 2, style: .continuous)
-                    .strokeBorder(Color.accentColor, lineWidth: 2.5)
+                    .strokeBorder(accent.color, lineWidth: 2.5)
                     .opacity(isSelected ? 1 : 0)
             }
             .animation(.press, value: isSelected)
@@ -428,7 +429,9 @@ struct SelectionBar: View {
                 }.help("Export")
                 Button { store.requestDelete(items) } label: {
                     Image(systemName: "trash")
-                }.help("Move to Trash")
+                }
+                .disabled(items.isEmpty || store.isDeleting)
+                .help("Move to Trash")
                 Divider().frame(height: 18)
                 Button { withAnimation(.fluid) { store.clearSelection() } } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)

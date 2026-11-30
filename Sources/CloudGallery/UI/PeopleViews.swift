@@ -275,6 +275,7 @@ struct PersonCalibrationSheet: View {
     @State private var newPersonName = ""
     @State private var pendingNewPersonFaceID: String?
     @State private var previewTask: Task<Void, Never>?
+    @State private var accent = SystemAccent.shared
 
     private var person: Person? { store.person(withID: personID) }
     private var displayName: String { person.map { store.displayName($0) } ?? "Person" }
@@ -318,6 +319,7 @@ struct PersonCalibrationSheet: View {
         .sheet(isPresented: $showLibraryPicker) {
             LibraryFacePickerSheet(personID: personID, personName: displayName)
                 .environment(store)
+                .tint(accent.color)
         }
         .alert("New Person Name", isPresented: $showNewPersonAlert) {
             TextField("Name", text: $newPersonName)
@@ -694,7 +696,7 @@ struct PersonCalibrationSheet: View {
                 if let previewCounts {
                     HStack(spacing: 10) {
                         Image(systemName: "sparkles")
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(accent.color)
                         Text("Live preview: **\(previewCounts.matched)** matched photos • **\(previewCounts.doubt)** uncertain to review")
                             .font(.callout)
                     }

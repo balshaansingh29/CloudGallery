@@ -108,6 +108,7 @@ struct PhotoEditorView: View {
     @Environment(LibraryStore.self) private var store
 
     @State private var model = PhotoEditModel()
+    @State private var accent = SystemAccent.shared
     @State private var tab: EditTab = .adjust
     @State private var isSaving = false
     @State private var confirmReplace = false
@@ -295,7 +296,7 @@ struct PhotoEditorView: View {
                         .font(.callout)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .background(model.state.filter == preset ? Color.accentColor.opacity(0.7) : Color.white.opacity(0.1),
+                        .background(model.state.filter == preset ? accent.color.opacity(0.7) : Color.white.opacity(0.1),
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.pressable)
@@ -317,7 +318,7 @@ struct PhotoEditorView: View {
                             .font(.callout)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
-                            .background(model.aspect == a ? Color.accentColor.opacity(0.7) : Color.white.opacity(0.1),
+                            .background(model.aspect == a ? accent.color.opacity(0.7) : Color.white.opacity(0.1),
                                         in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.pressable)

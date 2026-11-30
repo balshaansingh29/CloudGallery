@@ -4,6 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @Environment(LibraryStore.self) private var store
     @State private var updater = AppUpdater.shared
+    @State private var accent = SystemAccent.shared
     @State private var albumName = ""
 
     private var albumPromptTitle: String {
@@ -96,7 +97,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $store.showDuplicates) {
-            DuplicatesView().environment(store)
+            DuplicatesView().environment(store).tint(accent.color)
         }
         .sheet(isPresented: Binding(
             get: { store.calibratingPersonID != nil },
@@ -105,21 +106,9 @@ struct ContentView: View {
             if let pid = store.calibratingPersonID {
                 PersonCalibrationSheet(personID: pid)
                     .environment(store)
+                    .tint(accent.color)
             }
         }
-        .overlay(alignment: .top) {
-            if let message = store.busyMessage {
-                HStack(spacing: 10) {
-                    MinimalLoader(size: 14, lineWidth: 1.8)
-                    Text(message).font(.callout)
-                }
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .glassSurface(in: Capsule())
-                .padding(.top, 10)
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .animation(.fluid, value: store.busyMessage)
         .alert(albumPromptTitle, isPresented: Binding(
             get: { store.albumPrompt != nil },
             set: { if !$0 { store.albumPrompt = nil } })
@@ -135,6 +124,7 @@ struct ContentView: View {
         .sheet(isPresented: $store.showAddSource) {
             SourcesView(showsDone: true)
                 .environment(store)
+                .tint(accent.color)
                 .frame(width: 560, height: 560)
         }
         .overlay {
@@ -155,6 +145,14 @@ struct ContentView: View {
                     .transition(.opacity)
             }
         }
+        .overlay(alignment: .top) {
+            if let message = store.busyMessage {
+                BusyBanner(message: message, progress: store.busyProgress)
+                    .padding(.top, 12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.fluid, value: store.busyMessage == nil)
         .animation(.fluid, value: store.viewerItem == nil)
         .animation(.easeInOut(duration: 0.15), value: store.editingItemID)
         .animation(.fluid, value: store.peekItemID)
@@ -162,12 +160,11 @@ struct ContentView: View {
             store.pendingDeletion.count == 1
                 ? "Move “\(store.pendingDeletion.first?.name ?? "item")” to the Trash?"
                 : "Move \(store.pendingDeletion.count) items to the Trash?",
-            isPresented: Binding(get: { !store.pendingDeletion.isEmpty },
-                                 set: { if !$0 { store.pendingDeletion = [] } }),
+            isPresented: $store.showDeleteConfirmation,
             titleVisibility: .visible
         ) {
-            Button("Move to Trash", role: .destructive) { Task { await store.deletePending() } }
-            Button("Cancel", role: .cancel) { store.pendingDeletion = [] }
+            Button("Move to Trash", role: .destructive) { store.confirmPendingDeletion() }
+            Button("Cancel", role: .cancel) { store.cancelPendingDeletion() }
         } message: {
             Text("You can put them back from the Trash. If the folder is synced by OneDrive, Google Drive, Dropbox or iCloud, they are removed from the cloud too.")
         }
@@ -185,6 +182,44 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             store.syncIfStale()
         }
+    }
+}
+
+// MARK: - Busy Banner
+
+struct BusyBanner: View {
+    let message: String
+    let progress: Double?
+    @State private var accent = SystemAccent.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                MinimalLoader(size: 14, lineWidth: 1.8)
+                Text(message)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+            }
+            if let progress {
+                GeometryReader { geo in
+                    let clamped = min(max(progress, 0.04), 1.0)
+                    Capsule()
+                        .fill(Color.primary.opacity(0.16))
+                        .overlay(alignment: .leading) {
+                            Capsule()
+                                .fill(accent.color)
+                                .frame(width: geo.size.width * clamped)
+                        }
+                }
+                .frame(height: 4)
+                .animation(.easeOut(duration: 0.16), value: progress)
+            }
+        }
+        .frame(minWidth: progress == nil ? nil : 230, maxWidth: 360, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .glassSurface(in: RoundedRectangle(cornerRadius: progress == nil ? 22 : 16, style: .continuous))
+        .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
     }
 }
 

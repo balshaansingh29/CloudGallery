@@ -118,8 +118,26 @@ struct LocalFolderProvider: CloudProvider {
     /// Moves the file to the Trash. If the folder is kept by OneDrive / Google Drive / Dropbox / iCloud,
     /// the sync app then removes it from the cloud as well.
     func delete(_ item: MediaItem, account: Account) async throws {
+        guard let root = account.rootPath else { throw GalleryError.badResponse }
         let url = try fileURL(item, account)
-        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                do {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                    if FileManager.default.fileExists(atPath: root) {
+                        return
+                    }
+                    throw error
+                }
+            }.value
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            throw error
+        } catch {
+            // FileProvider / CloudStorage volumes (such as OneDrive) may lack a local .Trash directory
+            // for FileManager.trashItem; ask Finder/NSWorkspace to recycle the file instead.
+            _ = try await NSWorkspace.shared.recycle([url])
+        }
     }
 
     func disconnect(account: Account) async {}   // nothing stored in the Keychain
