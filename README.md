@@ -28,13 +28,6 @@
 
 *▶️ Full HD promo video with audio • [**Direct link (`Design/promo.mp4`)**](Design/promo.mp4)*
 
-<br/>
-
-### 🖼️ Multi-Select Floating Liquid Glass Action Bar
-<img src="Design/screenshot.png" width="880" alt="Cloud Gallery Screenshot — Multi-Selection Floating Glass Bar" />
-
-*Timeline grid with sidebar Smart Albums, My Albums, and the floating glass action capsule (`Add to Album` • `Share` • `Export` • `Trash`).*
-
 </div>
 
 ---
@@ -240,7 +233,6 @@ CloudGallery/
 ├── 🎨 Design/
 │   ├── AppIcon.icon                Layered Icon Composer icon (Default/Dark/Clear/Tinted)
 │   ├── AppIcon-1024.png            Hero app icon PNG
-│   ├── screenshot.png              App screenshot
 │   └── promo.mp4                   Full HD promo video with audio
 ├── 🛠️ Scripts/
 │   ├── build-app.sh                Release .app bundle builder + actool icon compiler
