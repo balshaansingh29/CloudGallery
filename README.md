@@ -24,11 +24,9 @@
 <div align="center">
 
 ### 🎥 Watch Cloud Gallery in Action
-<a href="Design/promo.mp4">
-  <img src="Design/demo.gif" width="880" alt="Cloud Gallery Promo Video — Swipe, Peek, People, Places & Liquid Glass" />
-</a>
+<video src="https://github.com/balshaansingh29/CloudGallery/raw/main/Design/promo.mp4" controls width="880"></video>
 
-*▶️ Auto-playing preview • [**Watch Full HD Video with Audio (`Design/promo.mp4`)**](Design/promo.mp4)*
+*▶️ Full HD promo video with audio • [**Direct link (`Design/promo.mp4`)**](Design/promo.mp4)*
 
 <br/>
 
@@ -243,7 +241,6 @@ CloudGallery/
 │   ├── AppIcon.icon                Layered Icon Composer icon (Default/Dark/Clear/Tinted)
 │   ├── AppIcon-1024.png            Hero app icon PNG
 │   ├── screenshot.png              App screenshot
-│   ├── demo.gif                    Animated README preview
 │   └── promo.mp4                   Full HD promo video with audio
 ├── 🛠️ Scripts/
 │   ├── build-app.sh                Release .app bundle builder + actool icon compiler
