@@ -237,7 +237,7 @@ private struct AboutSettings: View {
                          destination: URL(string: "https://github.com/\(AppUpdater.repoSlug)")!)
                 }
                 LabeledContent("Homebrew") {
-                    Text("brew install --cask --no-quarantine cloud-gallery")
+                    Text("brew install --cask --no-quarantine balshaansingh29/tap/cloud-gallery")
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
                         .foregroundStyle(.secondary)

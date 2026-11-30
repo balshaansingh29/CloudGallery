@@ -42,10 +42,12 @@ Most photo apps force a painful choice: **download gigabytes** of duplicates ont
 ### 🍻 Option 1: Homebrew Cask *(Recommended)*
 
 ```bash
-# Tap this repository and install Cloud Gallery
-brew tap balshaansingh29/cloudgallery https://github.com/balshaansingh29/CloudGallery
-brew install --cask --no-quarantine cloud-gallery
+brew tap balshaansingh29/tap
+brew trust balshaansingh29/tap
+brew install --cask --no-quarantine balshaansingh29/tap/cloud-gallery
 ```
+
+*(Homebrew 7+ requires `brew trust` once for third-party taps.)*
 
 To upgrade via Homebrew later:
 ```bash
@@ -222,7 +224,7 @@ Pure SwiftUI + `@Observable`, zero external packages, clean separation between p
 ```text
 CloudGallery/
 ├── 🍺 Casks/
-│   └── cloud-gallery.rb            Homebrew Cask definition (with livecheck & zap)
+│   └── cloud-gallery.rb            Homebrew Cask definition (also in balshaansingh29/homebrew-tap)
 ├── 🎨 Design/
 │   ├── AppIcon.icon                Layered Icon Composer icon (Default/Dark/Clear/Tinted)
 │   ├── AppIcon-1024.png            Hero app icon PNG
@@ -283,7 +285,7 @@ CloudGallery/
 - **macOS 26 Adaptive Appearances** — when built with Xcode 26, [`Scripts/build-app.sh`](Scripts/build-app.sh) compiles `AppIcon.icon` via `actool` into `Assets.car` for automatic **Default, Dark, Clear, and Tinted** icon themes.
 - **Universal Fallback** — older toolchains automatically bundle [`Resources/AppIcon.icns`](Resources/AppIcon.icns) (regenerable anytime with `python3 Design/make-icns.py`).
 - **GitHub Actions CI** — tagging `v*` (or dispatching manually) triggers [`.github/workflows/build-dmg.yml`](.github/workflows/build-dmg.yml) to build `CloudGallery.dmg`, compute `CloudGallery.dmg.sha256`, and publish a GitHub Release automatically.
-- *First launch note:* because `CloudGallery.app` is ad-hoc signed, right-click → **Open** on first launch (or install via `brew install --cask --no-quarantine cloud-gallery`).
+- *First launch note:* because `CloudGallery.app` is ad-hoc signed, right-click → **Open** on first launch (or install via `brew install --cask --no-quarantine balshaansingh29/tap/cloud-gallery`).
 
 ---
 
