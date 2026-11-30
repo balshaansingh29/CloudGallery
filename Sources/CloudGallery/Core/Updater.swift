@@ -53,7 +53,7 @@ enum UpdateState: Equatable {
 final class AppUpdater {
     static let shared = AppUpdater()
     static let repoSlug = "balshaansingh29/CloudGallery"
-    static let fallbackVersion = "1.2.0"
+    static let fallbackVersion = "1.2.1"
 
     var state: UpdateState = .idle
     var activeSheet: UpdaterSheet?
@@ -296,8 +296,16 @@ final class AppUpdater {
                 }.value
 
                 let targetApp = Self.targetApplicationURL()
-                try Self.launchSwapAndRelaunch(stagedApp: stagedApp, targetApp: targetApp, workDir: workDir)
+                let staleApps = Self.staleApplicationsToRemove(excluding: targetApp)
+                try Self.launchSwapAndRelaunch(
+                    stagedApp: stagedApp,
+                    targetApp: targetApp,
+                    staleApps: staleApps,
+                    workDir: workDir
+                )
 
+                self.activeSheet = nil
+                self.pendingInstallConfirmation = nil
                 NSApp.terminate(nil)
             } catch {
                 if !Task.isCancelled {
@@ -518,25 +526,158 @@ final class AppUpdater {
         throw UpdateError.missingAppBundle
     }
 
-    private static func targetApplicationURL() -> URL {
-        let current = Bundle.main.bundleURL
-        if current.pathExtension.lowercased() == "app" {
-            return current
-        }
+    private static func preferredSystemOrUserApplicationsTarget() -> URL {
+        let fm = FileManager.default
         let systemApps = URL(fileURLWithPath: "/Applications/CloudGallery.app")
-        if FileManager.default.isWritableFile(atPath: "/Applications") {
+        if fm.fileExists(atPath: systemApps.path) || fm.isWritableFile(atPath: "/Applications") {
             return systemApps
         }
-        let userApps = FileManager.default.homeDirectoryForCurrentUser
+        let userApps = fm.homeDirectoryForCurrentUser
             .appendingPathComponent("Applications", isDirectory: true)
-        try? FileManager.default.createDirectory(at: userApps, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: userApps, withIntermediateDirectories: true)
         return userApps.appendingPathComponent("CloudGallery.app")
     }
 
-    private static func launchSwapAndRelaunch(stagedApp: URL, targetApp: URL, workDir: URL) throws {
+    private static func isSourceCheckoutBundle(_ bundleURL: URL) -> Bool {
+        let fm = FileManager.default
+        let parent = bundleURL.deletingLastPathComponent()
+        return fm.fileExists(atPath: parent.appendingPathComponent("Package.swift").path)
+            || fm.fileExists(atPath: parent.appendingPathComponent(".git").path)
+    }
+
+    private static func isEphemeralOrManagedLocation(_ bundleURL: URL) -> Bool {
+        let path = bundleURL.standardizedFileURL.path
+        if path.hasPrefix("/Volumes/")
+            || path.contains("/AppTranslocation/")
+            || path.hasPrefix("/opt/homebrew/")
+            || path.hasPrefix("/usr/local/Cellar/") {
+            return true
+        }
+        let tempPath = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        if path.hasPrefix(tempPath) || path.hasPrefix("/private/var/folders/") || path.hasPrefix("/tmp/") {
+            return true
+        }
+        if let values = try? bundleURL.resourceValues(forKeys: [.volumeIsReadOnlyKey]),
+           values.volumeIsReadOnly == true {
+            return true
+        }
+        return false
+    }
+
+    private static func isInsideApplicationsFolder(_ bundleURL: URL) -> Bool {
+        let parentPath = bundleURL.deletingLastPathComponent().standardizedFileURL.path
+        let userAppsPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications", isDirectory: true)
+            .standardizedFileURL.path
+        return parentPath == "/Applications" || parentPath == userAppsPath
+    }
+
+    private static func isCloudGalleryBundle(at url: URL) -> Bool {
+        let plistURL = url.appendingPathComponent("Contents/Info.plist")
+        if let dict = NSDictionary(contentsOf: plistURL),
+           let bundleID = dict["CFBundleIdentifier"] as? String {
+            return bundleID == "com.cloudgallery.app"
+        }
+        return false
+    }
+
+    private static func isBundleDeletableWithoutElevation(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        let parent = url.deletingLastPathComponent()
+        guard fm.isWritableFile(atPath: parent.path) else { return false }
+        guard fm.fileExists(atPath: url.path) else { return true }
+        guard fm.isDeletableFile(atPath: url.path) else { return false }
+        let probePaths = [
+            url.path,
+            url.appendingPathComponent("Contents").path,
+            url.appendingPathComponent("Contents/MacOS").path,
+            url.appendingPathComponent("Contents/MacOS/CloudGallery").path,
+            url.appendingPathComponent("Contents/Info.plist").path,
+        ]
+        for path in probePaths where fm.fileExists(atPath: path) {
+            if !fm.isWritableFile(atPath: path) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func targetApplicationURL() -> URL {
+        let current = Bundle.main.bundleURL
+        guard current.pathExtension.lowercased() == "app" else {
+            return preferredSystemOrUserApplicationsTarget()
+        }
+        if isEphemeralOrManagedLocation(current) {
+            return preferredSystemOrUserApplicationsTarget()
+        }
+        if isSourceCheckoutBundle(current) {
+            return current
+        }
+        if !isInsideApplicationsFolder(current) {
+            return preferredSystemOrUserApplicationsTarget()
+        }
+        let systemApps = URL(fileURLWithPath: "/Applications/CloudGallery.app")
+        if current.standardizedFileURL.path != systemApps.path,
+           FileManager.default.fileExists(atPath: systemApps.path) {
+            return systemApps
+        }
+        return current
+    }
+
+    private static func staleApplicationsToRemove(excluding targetApp: URL) -> [URL] {
+        let fm = FileManager.default
+        let targetPath = targetApp.standardizedFileURL.path
+        var results: [URL] = []
+        var seen: Set<String> = [targetPath]
+
+        let appDirs = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true),
+        ]
+        for dir in appDirs {
+            guard let entries = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for entry in entries where entry.pathExtension.lowercased() == "app" {
+                let stdPath = entry.standardizedFileURL.path
+                guard seen.insert(stdPath).inserted else { continue }
+                if isCloudGalleryBundle(at: entry) {
+                    results.append(entry)
+                }
+            }
+        }
+
+        let current = Bundle.main.bundleURL
+        if current.pathExtension.lowercased() == "app",
+           !isEphemeralOrManagedLocation(current),
+           !isSourceCheckoutBundle(current) {
+            let currentPath = current.standardizedFileURL.path
+            if seen.insert(currentPath).inserted, isCloudGalleryBundle(at: current) {
+                results.append(current)
+            }
+        }
+
+        return results
+    }
+
+    private static func launchSwapAndRelaunch(
+        stagedApp: URL,
+        targetApp: URL,
+        staleApps: [URL],
+        workDir: URL
+    ) throws {
         let pid = ProcessInfo.processInfo.processIdentifier
+        let userUID = getuid()
         let parentDir = targetApp.deletingLastPathComponent()
+        let removalPaths = [targetApp] + staleApps
         let needsElevation = !FileManager.default.isWritableFile(atPath: parentDir.path)
+            || removalPaths.contains { !isBundleDeletableWithoutElevation($0) }
+
+        let cleanupFileURL = workDir.appendingPathComponent("cleanup-paths.txt")
+        let cleanupText = staleApps.map(\.path).joined(separator: "\n")
+        try cleanupText.write(to: cleanupFileURL, atomically: true, encoding: .utf8)
 
         let scriptURL = workDir.appendingPathComponent("install-update.sh")
         let script = """
@@ -545,32 +686,105 @@ final class AppUpdater {
         SRC="$2"
         DST="$3"
         WORK="$4"
+        CLEANUP_FILE="$5"
+        TARGET_UID="$6"
+
         i=0
-        while kill -0 "$PID" 2>/dev/null && [ $i -lt 150 ]; do
+        while kill -0 "$PID" 2>/dev/null && [ $i -lt 80 ]; do
             sleep 0.1
             i=$((i + 1))
         done
+        if kill -0 "$PID" 2>/dev/null; then
+            kill -TERM "$PID" 2>/dev/null || true
+            j=0
+            while kill -0 "$PID" 2>/dev/null && [ $j -lt 20 ]; do
+                sleep 0.1
+                j=$((j + 1))
+            done
+        fi
+        if kill -0 "$PID" 2>/dev/null; then
+            kill -KILL "$PID" 2>/dev/null || true
+            sleep 0.2
+        fi
+
+        remove_bundle() {
+            TARGET="$1"
+            [ -n "$TARGET" ] || return 0
+            if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
+                /usr/bin/chflags -R nouchg "$TARGET" 2>/dev/null || true
+                /bin/chmod -R u+rwX "$TARGET" 2>/dev/null || true
+                /bin/rm -rf "$TARGET" 2>/dev/null || true
+            fi
+        }
+
+        quit_bundle_processes() {
+            BUNDLE_PATH="$1"
+            [ -n "$BUNDLE_PATH" ] || return 0
+            EXEC_PREFIX="${BUNDLE_PATH}/Contents/MacOS/"
+            for P in $(/usr/bin/pgrep -f "$EXEC_PREFIX" 2>/dev/null); do
+                [ "$P" = "$$" ] && continue
+                kill -TERM "$P" 2>/dev/null || true
+            done
+            sleep 0.2
+            for P in $(/usr/bin/pgrep -f "$EXEC_PREFIX" 2>/dev/null); do
+                [ "$P" = "$$" ] && continue
+                kill -KILL "$P" 2>/dev/null || true
+            done
+        }
+
+        quit_bundle_processes "$DST"
+        if [ -f "$CLEANUP_FILE" ]; then
+            while IFS= read -r EXTRA || [ -n "$EXTRA" ]; do
+                [ -n "$EXTRA" ] || continue
+                quit_bundle_processes "$EXTRA"
+            done < "$CLEANUP_FILE"
+        fi
+
         DST_DIR="$(dirname "$DST")"
+        mkdir -p "$DST_DIR"
         STAGED="${DST_DIR}/.CloudGallery.app.new.$$"
         BACKUP="${DST_DIR}/.CloudGallery.app.backup.$$"
-        rm -rf "$STAGED" "$BACKUP"
+        remove_bundle "$STAGED"
+        remove_bundle "$BACKUP"
+
         if ! /usr/bin/ditto "$SRC" "$STAGED"; then
-            rm -rf "$STAGED" "$WORK"
+            remove_bundle "$STAGED"
+            rm -rf "$WORK"
             exit 1
         fi
         /usr/bin/xattr -dr com.apple.quarantine "$STAGED" 2>/dev/null || true
-        if [ -e "$DST" ]; then
-            if ! mv "$DST" "$BACKUP"; then
-                rm -rf "$STAGED" "$WORK"
+
+        if [ -e "$DST" ] || [ -L "$DST" ]; then
+            if ! /bin/mv -f "$DST" "$BACKUP"; then
+                remove_bundle "$STAGED"
+                rm -rf "$WORK"
                 exit 1
             fi
         fi
-        if mv "$STAGED" "$DST"; then
-            rm -rf "$BACKUP"
-            /usr/bin/open -n "$DST"
+
+        if /bin/mv -f "$STAGED" "$DST"; then
+            remove_bundle "$BACKUP"
+            for LEFT in "${DST_DIR}"/.CloudGallery.app.backup.* "${DST_DIR}"/.CloudGallery.app.new.*; do
+                [ -e "$LEFT" ] || continue
+                remove_bundle "$LEFT"
+            done
+            if [ -f "$CLEANUP_FILE" ]; then
+                while IFS= read -r EXTRA || [ -n "$EXTRA" ]; do
+                    [ -n "$EXTRA" ] || continue
+                    [ "$EXTRA" = "$DST" ] && continue
+                    remove_bundle "$EXTRA"
+                done < "$CLEANUP_FILE"
+            fi
+            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DST" >/dev/null 2>&1 || true
+            if [ "$(id -u)" -eq 0 ] && [ -n "$TARGET_UID" ]; then
+                /bin/launchctl asuser "$TARGET_UID" /usr/bin/open -n "$DST"
+            else
+                /usr/bin/open -n "$DST"
+            fi
         else
-            [ -e "$BACKUP" ] && [ ! -e "$DST" ] && mv "$BACKUP" "$DST"
-            rm -rf "$STAGED"
+            [ -e "$BACKUP" ] && [ ! -e "$DST" ] && /bin/mv -f "$BACKUP" "$DST"
+            remove_bundle "$STAGED"
+            rm -rf "$WORK"
             exit 1
         fi
         rm -rf "$WORK"
@@ -579,10 +793,10 @@ final class AppUpdater {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
 
         if needsElevation {
-            let escaped = [scriptURL.path, "\(pid)", stagedApp.path, targetApp.path, workDir.path]
+            let escaped = [scriptURL.path, "\(pid)", stagedApp.path, targetApp.path, workDir.path, cleanupFileURL.path, "\(userUID)"]
                 .map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
                 .joined(separator: " ")
-            let appleScriptSource = "do shell script \"/bin/sh \(escaped) >/dev/null 2>&1 &\" with administrator privileges"
+            let appleScriptSource = "do shell script \"nohup /bin/sh \(escaped) </dev/null >/dev/null 2>&1 &\" with administrator privileges"
             var errorInfo: NSDictionary?
             guard let appleScript = NSAppleScript(source: appleScriptSource) else {
                 throw UpdateError.installFailed("Unable to prepare administrator installer.")
@@ -595,11 +809,23 @@ final class AppUpdater {
         } else {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = [scriptURL.path, "\(pid)", stagedApp.path, targetApp.path, workDir.path]
+            process.arguments = [
+                "-c",
+                "nohup /bin/sh \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\" </dev/null >/dev/null 2>&1 &",
+                "sh",
+                scriptURL.path,
+                "\(pid)",
+                stagedApp.path,
+                targetApp.path,
+                workDir.path,
+                cleanupFileURL.path,
+                "\(userUID)",
+            ]
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             try process.run()
+            process.waitUntilExit()
         }
     }
 

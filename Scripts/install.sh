@@ -14,11 +14,36 @@ fi
 TMP_DIR="$(mktemp -d)"
 STAGED_APP="$DEST_DIR/.CloudGallery.app.new.$$"
 BACKUP_APP="$DEST_DIR/.CloudGallery.app.backup.$$"
+
+remove_bundle() {
+  local target="$1"
+  [ -n "$target" ] || return 0
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    chflags -R nouchg "$target" 2>/dev/null || true
+    chmod -R u+rwX "$target" 2>/dev/null || true
+    rm -rf "$target" 2>/dev/null || true
+  fi
+}
+
+quit_installed_instances() {
+  local bundle_path="$1"
+  [ -n "$bundle_path" ] || return 0
+  local exec_prefix="$bundle_path/Contents/MacOS/"
+  for pid in $(pgrep -f "$exec_prefix" 2>/dev/null || true); do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  sleep 0.3
+  for pid in $(pgrep -f "$exec_prefix" 2>/dev/null || true); do
+    kill -KILL "$pid" 2>/dev/null || true
+  done
+}
+
 cleanup() {
   if [ -d "$TMP_DIR/mount" ]; then
     hdiutil detach "$TMP_DIR/mount" -quiet -force >/dev/null 2>&1 || true
   fi
-  rm -rf "$TMP_DIR" "$STAGED_APP"
+  remove_bundle "$STAGED_APP"
+  rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 
@@ -74,18 +99,38 @@ fi
 
 DEST_APP="$DEST_DIR/$APP_NAME"
 echo "Staging $APP_NAME in $DEST_DIR..."
-rm -rf "$STAGED_APP" "$BACKUP_APP"
+remove_bundle "$STAGED_APP"
+remove_bundle "$BACKUP_APP"
 ditto "$TMP_DIR/mount/$APP_NAME" "$STAGED_APP"
 xattr -dr com.apple.quarantine "$STAGED_APP" 2>/dev/null || true
 
+quit_installed_instances "$DEST_APP"
+
 echo "Installing to $DEST_APP..."
-if [ -e "$DEST_APP" ]; then
-  mv "$DEST_APP" "$BACKUP_APP"
+if [ -e "$DEST_APP" ] || [ -L "$DEST_APP" ]; then
+  mv -f "$DEST_APP" "$BACKUP_APP"
 fi
-if mv "$STAGED_APP" "$DEST_APP"; then
-  rm -rf "$BACKUP_APP"
+if mv -f "$STAGED_APP" "$DEST_APP"; then
+  remove_bundle "$BACKUP_APP"
+  for leftover in "$DEST_DIR"/.CloudGallery.app.backup.* "$DEST_DIR"/.CloudGallery.app.new.*; do
+    [ -e "$leftover" ] || continue
+    remove_bundle "$leftover"
+  done
+  for search_dir in "/Applications" "$HOME/Applications"; do
+    [ -d "$search_dir" ] || continue
+    for candidate in "$search_dir"/*.app; do
+      [ -d "$candidate" ] || continue
+      [ "$candidate" = "$DEST_APP" ] && continue
+      bid="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$candidate/Contents/Info.plist" 2>/dev/null || true)"
+      if [ "$bid" = "com.cloudgallery.app" ]; then
+        quit_installed_instances "$candidate"
+        remove_bundle "$candidate"
+      fi
+    done
+  done
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST_APP" >/dev/null 2>&1 || true
 else
-  [ -e "$BACKUP_APP" ] && [ ! -e "$DEST_APP" ] && mv "$BACKUP_APP" "$DEST_APP"
+  [ -e "$BACKUP_APP" ] && [ ! -e "$DEST_APP" ] && mv -f "$BACKUP_APP" "$DEST_APP"
   echo "Error: Failed to install $APP_NAME." >&2
   exit 1
 fi

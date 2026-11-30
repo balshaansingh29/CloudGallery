@@ -1,6 +1,6 @@
 cask "cloud-gallery" do
-  version "1.2.0"
-  sha256 "220fb9f1f0baffe1505c384b289cc7c89a14189fc93ee06266477f5953eaf67a"
+  version "1.2.1"
+  sha256 "507703497a2e236a99dd38621b79a79d2c797806d225f3cb42d51cfc9da97aaf"
 
   url "https://github.com/balshaansingh29/CloudGallery/releases/download/v#{version}/CloudGallery.dmg"
   name "Cloud Gallery"
@@ -15,6 +15,8 @@ cask "cloud-gallery" do
   depends_on macos: :sonoma
 
   app "CloudGallery.app"
+
+  uninstall quit: "com.cloudgallery.app"
 
   zap trash: [
     "~/Library/Application Support/CloudGallery",

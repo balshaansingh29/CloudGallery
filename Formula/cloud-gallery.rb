@@ -69,13 +69,41 @@ class CloudGallery < Formula
         /bin/mkdir -p "$DEST_DIR"
       fi
       DEST="$DEST_DIR/CloudGallery.app"
-      if [ ! -e "$DEST" ]; then
+      SRC_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$SRC/Contents/Info.plist" 2>/dev/null || true)"
+      DST_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$DEST/Contents/Info.plist" 2>/dev/null || true)"
+
+      remove_bundle() {
+        local target="$1"
+        [ -n "$target" ] || return 0
+        if [ -e "$target" ] || [ -L "$target" ]; then
+          /usr/bin/chflags -R nouchg "$target" 2>/dev/null || true
+          /bin/chmod -R u+rwX "$target" 2>/dev/null || true
+          /bin/rm -rf "$target" 2>/dev/null || true
+        fi
+      }
+
+      if [ ! -e "$DEST" ] || [ "$SRC_VER" != "$DST_VER" ]; then
+        for pid in $(/usr/bin/pgrep -f "$DEST/Contents/MacOS/" 2>/dev/null || true); do
+          /bin/kill -TERM "$pid" 2>/dev/null || true
+        done
+        /bin/sleep 0.3
         STAGED="$DEST_DIR/.CloudGallery.app.new.$$"
-        /bin/rm -rf "$STAGED"
+        BACKUP="$DEST_DIR/.CloudGallery.app.backup.$$"
+        remove_bundle "$STAGED"
+        remove_bundle "$BACKUP"
         if /usr/bin/ditto "$SRC" "$STAGED"; then
-          /bin/mv "$STAGED" "$DEST" || /bin/rm -rf "$STAGED"
+          [ -e "$DEST" ] && /bin/mv -f "$DEST" "$BACKUP"
+          if /bin/mv -f "$STAGED" "$DEST"; then
+            remove_bundle "$BACKUP"
+            if [ "$DEST_DIR" = "/Applications" ] && [ -e "$HOME/Applications/CloudGallery.app" ]; then
+              remove_bundle "$HOME/Applications/CloudGallery.app"
+            fi
+          else
+            [ -e "$BACKUP" ] && [ ! -e "$DEST" ] && /bin/mv -f "$BACKUP" "$DEST"
+            remove_bundle "$STAGED"
+          fi
         else
-          /bin/rm -rf "$STAGED"
+          remove_bundle "$STAGED"
         fi
       fi
       exec /usr/bin/open -a "$DEST" "$@"
