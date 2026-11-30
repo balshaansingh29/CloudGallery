@@ -9,11 +9,11 @@
 <p>
   <img src="https://img.shields.io/badge/macOS-14%2B%20%7C%2026%20Liquid%20Glass-007AFF?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 14+ & macOS 26 Liquid Glass" />
   <img src="https://img.shields.io/badge/Swift-5.9%2B%20Pure%20Native-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 5.9+" />
-  <img src="https://img.shields.io/badge/Homebrew-Cask%20Ready-FBB040?style=for-the-badge&logo=homebrew&logoColor=black" alt="Homebrew Cask" />
+  <img src="https://img.shields.io/badge/Homebrew-Formula%20%26%20Cask-FBB040?style=for-the-badge&logo=homebrew&logoColor=black" alt="Homebrew Formula & Cask" />
   <img src="https://img.shields.io/badge/Updates-In--App%20Auto--Install-34C759?style=for-the-badge" alt="In-App Auto-Install Updates" />
 </p>
 
-**[🎬 Visual Tour](#-visual-tour)** • **[🍺 Homebrew & Quick Start](#-install--quick-start)** • **[✨ Features](#-whats-inside)** • **[☁️ Cloud Setup](#️-connecting-your-clouds)** • **[🔍 Search](#-power-search-syntax)** • **[🏗️ Architecture](#️-architecture-blueprint)**
+**[🎬 Visual Tour](#-visual-tour)** • **[🍺 Install](#-install--quick-start)** • **[✨ Features](#-whats-inside)** • **[☁️ Cloud Setup](#️-connecting-your-clouds)** • **[🔍 Search](#-power-search-syntax)** • **[🏗️ Architecture](#️-architecture-blueprint)**
 
 </div>
 
@@ -39,7 +39,25 @@ Most photo apps force a painful choice: **download gigabytes** of duplicates ont
 
 **Requirements:** macOS 14+ • Zero third-party Swift dependencies
 
-### 🍻 Option 1: Homebrew Cask *(Recommended)*
+### ⚡ Option 1: One-Line Installer *(No Homebrew Needed)*
+
+Downloads the latest DMG from GitHub Releases, verifies the SHA-256 checksum, installs `CloudGallery.app` into `/Applications`, and clears Gatekeeper quarantine:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/balshaansingh29/CloudGallery/main/Scripts/install.sh | bash
+```
+
+### 🍺 Option 2: Homebrew Formula *(Builds from Source — No Quarantine, Includes `cloud-gallery` CLI)*
+
+```bash
+brew tap balshaansingh29/tap
+brew trust balshaansingh29/tap
+brew install --formula balshaansingh29/tap/cloud-gallery
+```
+
+Launch anytime from Terminal with `cloud-gallery` (or link into `/Applications` as shown in caveats).
+
+### 🍻 Option 3: Homebrew Cask *(Pre-Built DMG)*
 
 ```bash
 brew tap balshaansingh29/tap
@@ -47,23 +65,22 @@ brew trust balshaansingh29/tap
 brew install --cask --no-quarantine balshaansingh29/tap/cloud-gallery
 ```
 
-*(Homebrew 7+ requires `brew trust` once for third-party taps.)*
+*(Homebrew 7+ requires `brew trust` once for third-party taps. Upgrade anytime with `brew upgrade cloud-gallery` or `brew upgrade --cask cloud-gallery`.)*
 
-To upgrade via Homebrew later:
-```bash
-brew upgrade --cask cloud-gallery
-```
+### 📦 Option 4: Direct DMG Download
 
-### 🔄 Option 2: Direct In-App Auto-Update
+Download the latest `CloudGallery.dmg` directly from [**GitHub Releases**](https://github.com/balshaansingh29/CloudGallery/releases/latest) and drag **Cloud Gallery** to **Applications** (right-click → **Open** on first launch).
 
-Already installed? Cloud Gallery checks GitHub Releases directly from **Cloud Gallery → Check for Updates…** or **Settings (`⌘,`) → About**:
+### 🔄 In-App Auto-Update *(Built Into All Installs)*
+
+Once installed, Cloud Gallery checks GitHub Releases directly from **Cloud Gallery → Check for Updates…** or **Settings (`⌘,`) → About**:
 - 📡 Checks `releases/latest` automatically (or on demand)
 - 🔐 Downloads the DMG with live progress and verifies SHA-256 integrity
 - ⚡ Swaps `CloudGallery.app` in place and **relaunches automatically** — no manual DMG dragging
 
 *(Optional: enable **"Automatically download and install updates"** in **Settings → About** for hands-free updates.)*
 
-### 🛠️ Option 3: Build from Source
+### 🛠️ Option 5: Build from Source
 
 ```bash
 # 1️⃣ Run directly in Xcode
@@ -223,13 +240,16 @@ Pure SwiftUI + `@Observable`, zero external packages, clean separation between p
 
 ```text
 CloudGallery/
-├── 🍺 Casks/
-│   └── cloud-gallery.rb            Homebrew Cask definition (also in balshaansingh29/homebrew-tap)
+├── 🍺 Formula/
+│   └── cloud-gallery.rb            Homebrew Formula (builds from source, installs CLI + .app)
+├── 🍻 Casks/
+│   └── cloud-gallery.rb            Homebrew Cask (pre-built DMG; both synced in balshaansingh29/homebrew-tap)
 ├── 🎨 Design/
 │   ├── AppIcon.icon                Layered Icon Composer icon (Default/Dark/Clear/Tinted)
 │   ├── AppIcon-1024.png            Hero app icon PNG
 │   └── promo.mp4                   Full HD promo video with audio
 ├── 🛠️ Scripts/
+│   ├── install.sh                  One-line curl installer (latest DMG + SHA-256 verify)
 │   ├── build-app.sh                Release .app bundle builder + actool icon compiler
 │   └── make-dmg.sh                 DMG packager
 └── Sources/CloudGallery/
@@ -285,7 +305,7 @@ CloudGallery/
 - **macOS 26 Adaptive Appearances** — when built with Xcode 26, [`Scripts/build-app.sh`](Scripts/build-app.sh) compiles `AppIcon.icon` via `actool` into `Assets.car` for automatic **Default, Dark, Clear, and Tinted** icon themes.
 - **Universal Fallback** — older toolchains automatically bundle [`Resources/AppIcon.icns`](Resources/AppIcon.icns) (regenerable anytime with `python3 Design/make-icns.py`).
 - **GitHub Actions CI** — tagging `v*` (or dispatching manually) triggers [`.github/workflows/build-dmg.yml`](.github/workflows/build-dmg.yml) to build `CloudGallery.dmg`, compute `CloudGallery.dmg.sha256`, and publish a GitHub Release automatically.
-- *First launch note:* because `CloudGallery.app` is ad-hoc signed, right-click → **Open** on first launch (or install via `brew install --cask --no-quarantine balshaansingh29/tap/cloud-gallery`).
+- *First launch note:* because `CloudGallery.app` is ad-hoc signed, right-click → **Open** on first launch (or install via the one-line installer, Homebrew Formula, or `brew install --cask --no-quarantine`).
 
 ---
 
