@@ -21,14 +21,7 @@
 
 ## 🎬 Visual Tour
 
-<div align="center">
-
-### 🎥 Watch Cloud Gallery in Action
-<video src="https://github.com/balshaansingh29/CloudGallery/raw/main/Design/promo.mp4" controls width="880"></video>
-
-*▶️ Full HD promo video with audio • [**Direct link (`Design/promo.mp4`)**](Design/promo.mp4)*
-
-</div>
+https://github.com/user-attachments/assets/a596d13a-ad91-40ae-be39-24a7a7db6527
 
 ---
 
