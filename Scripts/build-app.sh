@@ -4,8 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-1.2.1}"
-BUILD_NUMBER="${BUILD_NUMBER:-6}"
+VERSION="${VERSION:-1.2.2}"
+BUILD_NUMBER="${BUILD_NUMBER:-7}"
 
 swift build -c release
 BIN="$(swift build -c release --show-bin-path)/CloudGallery"
@@ -19,6 +19,10 @@ cp "$BIN" "$APP/Contents/MacOS/CloudGallery"
 # icon (Design/AppIcon.icon) is compiled too, so macOS 26 themes it automatically for
 # Default, Dark, Clear and Tinted appearances.
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+if [ -d Sources/CloudGallery/Resources/SFaceEmbedder.mlmodelc ]; then
+  rm -rf "$APP/Contents/Resources/SFaceEmbedder.mlmodelc"
+  cp -R Sources/CloudGallery/Resources/SFaceEmbedder.mlmodelc "$APP/Contents/Resources/SFaceEmbedder.mlmodelc"
+fi
 ICON_KEYS='<key>CFBundleIconFile</key><string>AppIcon</string>'
 if xcrun --find actool >/dev/null 2>&1 && [ -d Design/AppIcon.icon ]; then
   ACT_OUT="$(mktemp -d)"

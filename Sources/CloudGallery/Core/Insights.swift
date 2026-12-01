@@ -1,6 +1,8 @@
+import Accelerate
 import AppKit
 import CoreImage
 import CoreLocation
+import CoreML
 import Foundation
 import Vision
 
@@ -15,9 +17,9 @@ struct FaceRecord: Codable, Sendable {
     var tx: Double?, ty: Double?, tw: Double?, th: Double?
     /// Legacy archived VNFeaturePrintObservation (kept optional for backward compatibility).
     var print: Data?
-    /// L2-normalized FeaturePrint Rev2 float vector (768 dims) from eye-aligned, tight inner-face crop.
+    /// L2-normalized 128-D SFace identity embedding from 5-landmark aligned 112x112 face crop (with flip TTA).
     var featureVec: [Float]?
-    /// L2-normalized, mean-centered 20-D geometric facial landmark descriptor.
+    /// Legacy 20-D landmark descriptor (unused in v3, kept optional for Codable compatibility).
     var landmarkVec: [Float]?
     /// Vision face capture quality (0...1).
     var quality: Float?
@@ -51,12 +53,14 @@ struct PersonCalibration: Codable, Hashable, Sendable {
     /// True once the user saves calibration or confirms/rejects faces via calibration.
     var isCalibrated: Bool = false
 
+    /// Cosine distance threshold (1 - cosineSimilarity).
+    /// SFace 128-D calibrated on real multi-pose libraries: Strict 0.43 (cos 0.57) ... Balanced 0.498 (cos 0.50) ... Broad 0.58 (cos 0.42).
     var acceptThreshold: Float {
-        Float(0.37 + min(max(sensitivity, 0), 1) * 0.17) // Strict 0.37 ... Balanced 0.446 ... Broad 0.54
+        Float(0.43 + min(max(sensitivity, 0), 1) * 0.15)
     }
 
     var doubtUpperThreshold: Float {
-        acceptThreshold + 0.105
+        acceptThreshold + 0.085
     }
 }
 
@@ -124,39 +128,262 @@ enum PlaceKey {
     }
 }
 
+// MARK: - Core ML Face Identity Embedder (SFace MobileFaceNet INT8)
+
+final class FaceIdentityEmbedder: @unchecked Sendable {
+    static let shared = FaceIdentityEmbedder()
+
+    private let lock = NSLock()
+    private var cachedModel: MLModel?
+    private var loadAttempted = false
+
+    // Standard ArcFace / SFace 5-point reference coordinates inside a 112x112 top-left canvas:
+    // [viewer-left eye, viewer-right eye, nose tip, viewer-left mouth corner, viewer-right mouth corner]
+    private static let dst5: [CGPoint] = [
+        CGPoint(x: 38.2946, y: 51.6963),
+        CGPoint(x: 73.5318, y: 51.5014),
+        CGPoint(x: 56.0252, y: 71.7366),
+        CGPoint(x: 41.5493, y: 92.3655),
+        CGPoint(x: 70.7299, y: 92.2041)
+    ]
+    private static let dst2: [CGPoint] = [dst5[0], dst5[1]]
+
+    private func model() -> MLModel? {
+        lock.lock()
+        defer { lock.unlock() }
+        if loadAttempted { return cachedModel }
+        loadAttempted = true
+        guard let url = Self.locateModelURL() else { return nil }
+        let config = MLModelConfiguration()
+        config.computeUnits = .all
+        cachedModel = try? MLModel(contentsOf: url, configuration: config)
+        return cachedModel
+    }
+
+    private static func locateModelURL() -> URL? {
+        if let url = Bundle.main.url(forResource: "SFaceEmbedder", withExtension: "mlmodelc") {
+            return url
+        }
+        if let bundleURL = Bundle.main.url(forResource: "CloudGallery_CloudGallery", withExtension: "bundle"),
+           let resourceBundle = Bundle(url: bundleURL),
+           let url = resourceBundle.url(forResource: "SFaceEmbedder", withExtension: "mlmodelc") {
+            return url
+        }
+        #if SWIFT_PACKAGE
+        if Bundle.main.bundleURL.pathExtension != "app",
+           let url = Bundle.module.url(forResource: "SFaceEmbedder", withExtension: "mlmodelc") {
+            return url
+        }
+        #endif
+        return nil
+    }
+
+    func embedding(in cg: CGImage, face: VNFaceObservation) -> [Float]? {
+        guard let model = model() else { return nil }
+        guard let aligned = Self.alignFace112(cg: cg, face: face, mirrored: false),
+              let v1 = Self.runModel(model: model, aligned: aligned)
+        else { return nil }
+
+        // Horizontal-flip Test-Time Augmentation improves pose & lighting consistency.
+        if let alignedFlip = Self.alignFace112(cg: cg, face: face, mirrored: true),
+           let v2 = Self.runModel(model: model, aligned: alignedFlip),
+           v1.count == v2.count {
+            var sum = [Float](repeating: 0, count: v1.count)
+            for i in 0..<v1.count { sum[i] = v1[i] + v2[i] }
+            if let norm = InsightsEngine.l2Normalize(sum) { return norm }
+        }
+        return v1
+    }
+
+    private static func runModel(model: MLModel, aligned: CGImage) -> [Float]? {
+        guard let fv = try? MLFeatureValue(
+            cgImage: aligned,
+            pixelsWide: 112,
+            pixelsHigh: 112,
+            pixelFormatType: kCVPixelFormatType_32BGRA,
+            options: nil
+        ),
+              let input = try? MLDictionaryFeatureProvider(dictionary: ["face": fv]),
+              let out = try? model.prediction(from: input),
+              let arr = out.featureValue(for: "embedding")?.multiArrayValue
+        else { return nil }
+
+        let count = arr.count
+        guard count > 0 else { return nil }
+        var vec = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            vec[i] = arr[i].floatValue
+        }
+        return InsightsEngine.l2Normalize(vec)
+    }
+
+    private static func regionCenter(_ region: VNFaceLandmarkRegion2D?, size: CGSize) -> CGPoint? {
+        guard let region, region.pointCount > 0 else { return nil }
+        let pts = region.pointsInImage(imageSize: size)
+        var sx: CGFloat = 0, sy: CGFloat = 0
+        for i in 0..<region.pointCount {
+            sx += pts[i].x
+            sy += pts[i].y
+        }
+        return CGPoint(x: sx / CGFloat(region.pointCount), y: sy / CGFloat(region.pointCount))
+    }
+
+    /// Extracts 5 facial landmarks (or 2-eye fallback) in top-left image pixel coordinates.
+    /// In Apple Vision, `leftEye` is the viewer's left eye and `rightEye` is the viewer's right eye.
+    private static func fivePointsTopLeft(face: VNFaceObservation, size: CGSize) -> [CGPoint]? {
+        guard let lm = face.landmarks,
+              let leftEyeBL = regionCenter(lm.leftPupil, size: size) ?? regionCenter(lm.leftEye, size: size),
+              let rightEyeBL = regionCenter(lm.rightPupil, size: size) ?? regionCenter(lm.rightEye, size: size)
+        else { return nil }
+
+        let iod = hypot(rightEyeBL.x - leftEyeBL.x, rightEyeBL.y - leftEyeBL.y)
+        guard iod >= 6 else { return nil }
+
+        let h = size.height
+        let toTL: (CGPoint) -> CGPoint = { CGPoint(x: $0.x, y: h - $0.y) }
+        let p0 = toTL(leftEyeBL)
+        let p1 = toTL(rightEyeBL)
+
+        var noseBL: CGPoint?
+        if let crest = lm.noseCrest, crest.pointCount > 0 {
+            noseBL = crest.pointsInImage(imageSize: size)[crest.pointCount - 1]
+        } else if let nose = lm.nose, nose.pointCount > 0 {
+            let pts = nose.pointsInImage(imageSize: size)
+            var sx: CGFloat = 0, sy: CGFloat = 0
+            for i in 0..<nose.pointCount { sx += pts[i].x; sy += pts[i].y }
+            noseBL = CGPoint(x: sx / CGFloat(nose.pointCount), y: sy / CGFloat(nose.pointCount))
+        }
+
+        var mouthLeftBL: CGPoint?
+        var mouthRightBL: CGPoint?
+        if let lips = lm.outerLips, lips.pointCount >= 4 {
+            let pts = lips.pointsInImage(imageSize: size)
+            let ex = rightEyeBL.x - leftEyeBL.x
+            let ey = rightEyeBL.y - leftEyeBL.y
+            let ux = ex / iod, uy = ey / iod
+            var minProj = CGFloat.greatestFiniteMagnitude
+            var maxProj = -CGFloat.greatestFiniteMagnitude
+            for i in 0..<lips.pointCount {
+                let p = pts[i]
+                let proj = p.x * ux + p.y * uy
+                if proj < minProj { minProj = proj; mouthLeftBL = p }
+                if proj > maxProj { maxProj = proj; mouthRightBL = p }
+            }
+        }
+
+        if let noseBL, let mouthLeftBL, let mouthRightBL {
+            return [p0, p1, toTL(noseBL), toTL(mouthLeftBL), toTL(mouthRightBL)]
+        }
+        return [p0, p1]
+    }
+
+    private static func similarityTransform(src: [CGPoint], dst: [CGPoint]) -> CGAffineTransform? {
+        let n = src.count
+        guard n == dst.count, n >= 2 else { return nil }
+        var smx = 0.0, smy = 0.0, dmx = 0.0, dmy = 0.0
+        for i in 0..<n {
+            smx += Double(src[i].x); smy += Double(src[i].y)
+            dmx += Double(dst[i].x); dmy += Double(dst[i].y)
+        }
+        smx /= Double(n); smy /= Double(n)
+        dmx /= Double(n); dmy /= Double(n)
+
+        var numA = 0.0, numB = 0.0, den = 0.0
+        for i in 0..<n {
+            let sx = Double(src[i].x) - smx
+            let sy = Double(src[i].y) - smy
+            let dx = Double(dst[i].x) - dmx
+            let dy = Double(dst[i].y) - dmy
+            den += sx * sx + sy * sy
+            numA += sx * dx + sy * dy
+            numB += sx * dy - sy * dx
+        }
+        guard den > 1e-6 else { return nil }
+        let a = numA / den
+        let b = numB / den
+        let tx = dmx - (a * smx - b * smy)
+        let ty = dmy - (b * smx + a * smy)
+        return CGAffineTransform(a: a, b: b, c: -b, d: a, tx: tx, ty: ty)
+    }
+
+    private static func alignFace112(cg: CGImage, face: VNFaceObservation, mirrored: Bool) -> CGImage? {
+        let size = CGSize(width: cg.width, height: cg.height)
+        guard let src = fivePointsTopLeft(face: face, size: size) else { return nil }
+        let dst = src.count == 5 ? dst5 : dst2
+        guard let t = similarityTransform(src: src, dst: dst) else { return nil }
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: 112,
+            height: 112,
+            bitsPerComponent: 8,
+            bytesPerRow: 112 * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        ctx.interpolationQuality = .high
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 112, height: 112))
+
+        if mirrored {
+            ctx.translateBy(x: 112, y: 0)
+            ctx.scaleBy(x: -1, y: 1)
+        }
+        ctx.translateBy(x: 0, y: 112)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.concatenate(t)
+        ctx.translateBy(x: 0, y: size.height)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(cg, in: CGRect(origin: .zero, size: size))
+        return ctx.makeImage()
+    }
+}
+
 // MARK: - Engine
 
-/// On-device face recognition & calibration (Vision + CoreImage) and place naming (reverse geocoding).
-/// Face scanning uses small thumbnails or fast local previews, aligns each face by eye line, strips
-/// background/clothing, extracts a Vision FeaturePrint Rev2 + geometric facial landmark vector, and
-/// applies prototype-based clustering with per-person calibration and uncertain-match review.
+/// On-device face recognition & calibration (Vision + SFace Core ML) and place naming (reverse geocoding).
+/// Face scanning aligns every detected face with a 5-landmark 2D similarity warp onto a 112x112
+/// ArcFace/SFace template, extracts a 128-D L2-normalized identity embedding with flip-TTA, and runs
+/// multi-stage prototype + agglomerative identity clustering with per-person calibration and doubt review.
 actor InsightsEngine {
     static let shared = InsightsEngine()
-    static let currentFaceModelVersion = 2
+    static let currentFaceModelVersion = 3
+
+    private struct FaceAnchor: Codable, Sendable {
+        var itemID: String
+        var x: Double
+        var y: Double
+        var w: Double
+        var h: Double
+    }
 
     private struct LegacyNameSeed: Codable, Sendable {
+        var personID: String?
         var name: String
-        var anchorItemID: String
+        var anchorItemID: String?
         var anchorX: Double
         var anchorY: Double
         var anchorW: Double
         var anchorH: Double
+        var confirmedAnchors: [FaceAnchor]?
+        var referenceAnchors: [FaceAnchor]?
+        var rejectedAnchors: [FaceAnchor]?
     }
 
     private struct Saved: Codable {
         var faceModelVersion: Int?
         var faces: [FaceRecord] = []
-        var scanned: [String: String] = [:]        // item ID → version tag when scanned
-        var names: [String: String] = [:]          // person ID → name
-        var merges: [String: String] = [:]         // person ID → person ID it was merged into
+        var scanned: [String: String] = [:]        // item ID -> version tag when scanned
+        var names: [String: String] = [:]          // person ID -> name
+        var merges: [String: String] = [:]         // person ID -> person ID it was merged into
         var calibrations: [String: PersonCalibration] = [:]
         var legacySeeds: [LegacyNameSeed] = []
-        var cells: [String: String] = [:]          // place cell → place name ("" = nothing found)
+        var cells: [String: String] = [:]          // place cell -> place name ("" = nothing found)
     }
 
     private var data = Saved()
     private var loaded = false
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private var fileURL: URL { AppPaths.support.appendingPathComponent("insights.json") }
 
@@ -170,42 +397,93 @@ actor InsightsEngine {
         migrateIfNeeded()
     }
 
-    /// Automatically upgrades v1 face records (unaligned, over-padded, old threshold) to v2 once,
-    /// preserving all user-assigned names by matching each person's representative face box on re-scan.
+    /// Automatically upgrades older face models to v3 once, preserving saved names, confirmed anchors,
+    /// reference stars, rejected faces, and sensitivity preferences across the re-scan.
     private func migrateIfNeeded() {
         let version = data.faceModelVersion ?? 1
         guard version < Self.currentFaceModelVersion else { return }
-
-        if !data.names.isEmpty {
-            let facesByID = Dictionary(data.faces.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            let facesByItem = Dictionary(grouping: data.faces, by: \.itemID)
-            var seeds: [LegacyNameSeed] = data.legacySeeds
-            for (pid, name) in data.names {
-                let targetID = resolveMerge(pid)
-                if let face = facesByID[targetID] ?? facesByID[pid] {
-                    seeds.append(LegacyNameSeed(
-                        name: name,
-                        anchorItemID: face.itemID,
-                        anchorX: face.x, anchorY: face.y, anchorW: face.w, anchorH: face.h
-                    ))
-                } else if let anyFace = facesByItem.values.flatMap({ $0 }).first(where: { resolveMerge($0.id) == targetID }) {
-                    seeds.append(LegacyNameSeed(
-                        name: name,
-                        anchorItemID: anyFace.itemID,
-                        anchorX: anyFace.x, anchorY: anyFace.y, anchorW: anyFace.w, anchorH: anyFace.h
-                    ))
-                }
-            }
-            data.legacySeeds = seeds
-        }
-
-        data.faces = []
-        data.scanned = [:]
-        data.names = [:]
-        data.merges = [:]
-        data.calibrations = [:]
+        preservePeopleForRescan()
         data.faceModelVersion = Self.currentFaceModelVersion
         save()
+    }
+
+    private func preservePeopleForRescan() {
+        let facesByID = Dictionary(data.faces.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let allFaces = data.faces
+
+        var personIDs = Set<String>()
+        for pid in data.names.keys { personIDs.insert(resolveMerge(pid)) }
+        for (pid, cal) in data.calibrations {
+            if !cal.confirmedFaceIDs.isEmpty || !cal.referenceFaceIDs.isEmpty || !cal.rejectedFaceIDs.isEmpty {
+                personIDs.insert(resolveMerge(pid))
+            }
+        }
+
+        var seeds = data.legacySeeds
+        var preservedNames: [String: String] = [:]
+        var preservedCalibrations: [String: PersonCalibration] = [:]
+
+        func makeAnchor(_ f: FaceRecord) -> FaceAnchor {
+            FaceAnchor(itemID: f.itemID, x: f.x, y: f.y, w: f.w, h: f.h)
+        }
+
+        for pid in personIDs.sorted() {
+            let name = data.names[pid]
+                ?? data.names.first(where: { resolveMerge($0.key) == pid })?.value
+                ?? ""
+
+            var cal = data.calibrations[pid] ?? PersonCalibration()
+            for (src, _) in data.merges where resolveMerge(src) == pid {
+                if let sub = data.calibrations[src] {
+                    cal.referenceFaceIDs.append(contentsOf: sub.referenceFaceIDs)
+                    cal.confirmedFaceIDs.append(contentsOf: sub.confirmedFaceIDs)
+                    cal.rejectedFaceIDs.append(contentsOf: sub.rejectedFaceIDs)
+                }
+            }
+
+            let confAnchors = cal.confirmedFaceIDs.compactMap { facesByID[$0] }.map(makeAnchor)
+            let refAnchors = cal.referenceFaceIDs.compactMap { facesByID[$0] }.map(makeAnchor)
+            let rejAnchors = cal.rejectedFaceIDs.compactMap { facesByID[$0] }.map(makeAnchor)
+
+            let repFace = facesByID[pid]
+                ?? cal.referenceFaceIDs.compactMap { facesByID[$0] }.first
+                ?? cal.confirmedFaceIDs.compactMap { facesByID[$0] }.first
+                ?? allFaces.first(where: { resolveMerge($0.id) == pid })
+
+            guard repFace != nil || !confAnchors.isEmpty || !refAnchors.isEmpty || !rejAnchors.isEmpty else {
+                continue
+            }
+
+            let primary = repFace.map(makeAnchor) ?? confAnchors.first ?? refAnchors.first
+            seeds.append(LegacyNameSeed(
+                personID: pid,
+                name: name,
+                anchorItemID: primary?.itemID,
+                anchorX: primary?.x ?? 0,
+                anchorY: primary?.y ?? 0,
+                anchorW: primary?.w ?? 0,
+                anchorH: primary?.h ?? 0,
+                confirmedAnchors: confAnchors.isEmpty ? nil : confAnchors,
+                referenceAnchors: refAnchors.isEmpty ? nil : refAnchors,
+                rejectedAnchors: rejAnchors.isEmpty ? nil : rejAnchors
+            ))
+
+            if !name.isEmpty { preservedNames[pid] = name }
+            if !cal.confirmedFaceIDs.isEmpty || !cal.referenceFaceIDs.isEmpty || !cal.rejectedFaceIDs.isEmpty || !name.isEmpty {
+                var cleanCal = PersonCalibration()
+                cleanCal.sensitivity = cal.sensitivity
+                cleanCal.includeSideProfiles = cal.includeSideProfiles
+                cleanCal.isCalibrated = cal.isCalibrated
+                preservedCalibrations[pid] = cleanCal
+            }
+        }
+
+        data.legacySeeds = seeds
+        data.faces = []
+        data.scanned = [:]
+        data.merges = [:]
+        data.names = preservedNames
+        data.calibrations = preservedCalibrations
     }
 
     private func save() {
@@ -221,54 +499,66 @@ actor InsightsEngine {
         try? FileManager.default.removeItem(at: fileURL)
     }
 
-    /// Clears face detections so every photo is re-scanned with the latest model while preserving saved names.
+    /// Clears face detections so every photo is re-scanned with the latest model while preserving saved names and calibration feedback.
     func prepareRescanPreservingNames() {
         ensureLoaded()
-        let facesByID = Dictionary(data.faces.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        var seeds = data.legacySeeds
-        for (pid, name) in data.names {
-            let target = resolveMerge(pid)
-            if let f = facesByID[target] ?? facesByID[pid] {
-                seeds.append(LegacyNameSeed(
-                    name: name,
-                    anchorItemID: f.itemID,
-                    anchorX: f.x, anchorY: f.y, anchorW: f.w, anchorH: f.h
-                ))
-            }
-        }
-        data.legacySeeds = seeds
-        data.faces = []
-        data.scanned = [:]
-        data.names = [:]
-        data.merges = [:]
-        data.calibrations = [:]
+        preservePeopleForRescan()
         save()
     }
 
-    // MARK: - Face Scanning (Eye-Aligned + Tight Crop + Landmarks + Quality)
+    // MARK: - Face Scanning (5-Landmark Aligned SFace Core ML)
 
     func scanFaces(
         items: [MediaItem],
-        image: @Sendable (MediaItem) async -> CGImage?,
+        image: @escaping @Sendable (MediaItem) async -> CGImage?,
         progress: @Sendable (Int, Int) async -> Void
     ) async {
         ensureLoaded()
         let todo = items.filter { $0.kind == .photo && data.scanned[$0.id] != ($0.versionTag ?? "") }
         guard !todo.isEmpty else { return }
 
+        let total = todo.count
+        let batchSize = 4
         var done = 0
-        for item in todo {
+        var idx = 0
+
+        while idx < total {
             if Task.isCancelled { break }
-            if let cg = await image(item) {
-                data.faces.removeAll { $0.itemID == item.id }
-                let newFaces = detect(in: cg, itemID: item.id)
-                data.faces.append(contentsOf: newFaces)
-                applyLegacySeeds(forItemID: item.id, newFaces: newFaces)
-                data.scanned[item.id] = item.versionTag ?? ""
+            let end = min(idx + batchSize, total)
+            let chunk = Array(todo[idx..<end])
+            idx = end
+
+            let results = await withTaskGroup(of: (String, String, [FaceRecord]?)?.self) { group -> [(String, String, [FaceRecord]?)] in
+                for item in chunk {
+                    group.addTask {
+                        if Task.isCancelled { return nil }
+                        guard let cg = await image(item) else { return (item.id, item.versionTag ?? "", nil) }
+                        let faces = Self.detect(in: cg, itemID: item.id)
+                        return (item.id, item.versionTag ?? "", faces)
+                    }
+                }
+                var out: [(String, String, [FaceRecord]?)] = []
+                out.reserveCapacity(chunk.count)
+                for await res in group {
+                    if let res { out.append(res) }
+                }
+                return out
             }
-            done += 1
-            if done % 20 == 0 || done == todo.count {
-                await progress(done, todo.count)
+
+            for (itemID, versionTag, maybeFaces) in results {
+                if let newFaces = maybeFaces {
+                    data.faces.removeAll { $0.itemID == itemID }
+                    data.faces.append(contentsOf: newFaces)
+                    applyLegacySeeds(forItemID: itemID, newFaces: newFaces)
+                    data.scanned[itemID] = versionTag
+                }
+                done += 1
+            }
+
+            if done % 20 < batchSize || done == total {
+                await progress(done, total)
+            }
+            if done % 40 < batchSize || done == total {
                 save()
             }
         }
@@ -276,24 +566,106 @@ actor InsightsEngine {
     }
 
     private func applyLegacySeeds(forItemID itemID: String, newFaces: [FaceRecord]) {
-        let matchingIndices = data.legacySeeds.indices.filter { data.legacySeeds[$0].anchorItemID == itemID }
-        guard !matchingIndices.isEmpty else { return }
+        guard !data.legacySeeds.isEmpty else { return }
 
-        if !newFaces.isEmpty {
-            for idx in matchingIndices.reversed() {
-                let seed = data.legacySeeds[idx]
-                let seedRect = CGRect(x: seed.anchorX, y: seed.anchorY, width: seed.anchorW, height: seed.anchorH)
-                let best = newFaces.max { a, b in
-                    Self.rectScore(a.paddedRect, seedRect) < Self.rectScore(b.paddedRect, seedRect)
-                }
-                if let best, data.names[best.id] == nil {
-                    data.names[best.id] = seed.name
-                }
-                data.legacySeeds.remove(at: idx)
+        func matchFace(for anchor: FaceAnchor) -> FaceRecord? {
+            guard !newFaces.isEmpty else { return nil }
+            let rect = CGRect(x: anchor.x, y: anchor.y, width: anchor.w, height: anchor.h)
+            let best = newFaces.max { a, b in
+                Self.rectScore(a.paddedRect, rect) < Self.rectScore(b.paddedRect, rect)
             }
-        } else {
-            for idx in matchingIndices.reversed() {
+            guard let best, Self.rectScore(best.paddedRect, rect) > -0.45 else { return nil }
+            return best
+        }
+
+        for idx in data.legacySeeds.indices.reversed() {
+            var seed = data.legacySeeds[idx]
+            let pid = seed.personID ?? ""
+            var targetID: String? = pid.isEmpty ? nil : pid
+
+            if seed.anchorItemID == itemID {
+                let anchor = FaceAnchor(itemID: itemID, x: seed.anchorX, y: seed.anchorY, w: seed.anchorW, h: seed.anchorH)
+                if let matched = matchFace(for: anchor) {
+                    let chosenID = targetID ?? matched.id
+                    targetID = chosenID
+                    seed.personID = chosenID
+                    if !seed.name.isEmpty, data.names[chosenID] == nil {
+                        data.names[chosenID] = seed.name
+                    }
+                    var cal = data.calibrations[chosenID] ?? PersonCalibration()
+                    if !cal.confirmedFaceIDs.contains(matched.id) {
+                        cal.confirmedFaceIDs.append(matched.id)
+                    }
+                    data.calibrations[chosenID] = cal
+                }
+                seed.anchorItemID = nil
+            }
+
+            if var conf = seed.confirmedAnchors, conf.contains(where: { $0.itemID == itemID }) {
+                for a in conf where a.itemID == itemID {
+                    if let matched = matchFace(for: a) {
+                        let chosenID = targetID ?? matched.id
+                        targetID = chosenID
+                        seed.personID = chosenID
+                        if !seed.name.isEmpty, data.names[chosenID] == nil {
+                            data.names[chosenID] = seed.name
+                        }
+                        var cal = data.calibrations[chosenID] ?? PersonCalibration()
+                        if !cal.confirmedFaceIDs.contains(matched.id) {
+                            cal.confirmedFaceIDs.append(matched.id)
+                        }
+                        cal.isCalibrated = true
+                        data.calibrations[chosenID] = cal
+                    }
+                }
+                conf.removeAll { $0.itemID == itemID }
+                seed.confirmedAnchors = conf.isEmpty ? nil : conf
+            }
+
+            if var refs = seed.referenceAnchors, refs.contains(where: { $0.itemID == itemID }) {
+                for a in refs where a.itemID == itemID {
+                    if let matched = matchFace(for: a) {
+                        let chosenID = targetID ?? matched.id
+                        targetID = chosenID
+                        seed.personID = chosenID
+                        var cal = data.calibrations[chosenID] ?? PersonCalibration()
+                        if !cal.confirmedFaceIDs.contains(matched.id) {
+                            cal.confirmedFaceIDs.append(matched.id)
+                        }
+                        if !cal.referenceFaceIDs.contains(matched.id) && cal.referenceFaceIDs.count < 8 {
+                            cal.referenceFaceIDs.append(matched.id)
+                        }
+                        cal.isCalibrated = true
+                        data.calibrations[chosenID] = cal
+                    }
+                }
+                refs.removeAll { $0.itemID == itemID }
+                seed.referenceAnchors = refs.isEmpty ? nil : refs
+            }
+
+            if var rej = seed.rejectedAnchors, rej.contains(where: { $0.itemID == itemID }) {
+                for a in rej where a.itemID == itemID {
+                    if let matched = matchFace(for: a), let chosenID = targetID {
+                        var cal = data.calibrations[chosenID] ?? PersonCalibration()
+                        if !cal.rejectedFaceIDs.contains(matched.id) {
+                            cal.rejectedFaceIDs.append(matched.id)
+                        }
+                        cal.isCalibrated = true
+                        data.calibrations[chosenID] = cal
+                    }
+                }
+                rej.removeAll { $0.itemID == itemID }
+                seed.rejectedAnchors = rej.isEmpty ? nil : rej
+            }
+
+            let finished = seed.anchorItemID == nil
+                && seed.confirmedAnchors == nil
+                && seed.referenceAnchors == nil
+                && seed.rejectedAnchors == nil
+            if finished {
                 data.legacySeeds.remove(at: idx)
+            } else {
+                data.legacySeeds[idx] = seed
             }
         }
     }
@@ -307,7 +679,7 @@ actor InsightsEngine {
         return iou - dist
     }
 
-    private func detect(in cg: CGImage, itemID: String) -> [FaceRecord] {
+    nonisolated private static func detect(in cg: CGImage, itemID: String) -> [FaceRecord] {
         let landmarksReq = VNDetectFaceLandmarksRequest()
         landmarksReq.revision = VNDetectFaceLandmarksRequestRevision3
 
@@ -317,14 +689,12 @@ actor InsightsEngine {
             return []
         }
 
-        // Compute capture quality on the detected faces.
         let qualityReq = VNDetectFaceCaptureQualityRequest()
         qualityReq.inputFaceObservations = faceObs
         try? handler.perform([qualityReq])
         let observations = qualityReq.results ?? faceObs
 
         let imgW = CGFloat(cg.width), imgH = CGFloat(cg.height)
-        let baseCI = CIImage(cgImage: cg)
         var detected: [FaceRecord] = []
 
         for face in observations {
@@ -332,7 +702,7 @@ actor InsightsEngine {
             let pixelW = b.width * imgW
             let pixelH = b.height * imgH
             let minPx = Float(min(pixelW, pixelH))
-            guard minPx >= 28, b.width > 0.03, b.height > 0.03 else { continue }
+            guard minPx >= 26, b.width > 0.025, b.height > 0.025 else { continue }
 
             let pad: CGFloat = 0.22
             let padded = CGRect(
@@ -343,26 +713,13 @@ actor InsightsEngine {
             ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
             guard !padded.isNull, padded.width > 0, padded.height > 0 else { continue }
 
-            guard let alignedCrop = makeAlignedFaceCrop(
-                baseCI: baseCI,
-                imageSize: CGSize(width: imgW, height: imgH),
-                face: face
-            ) else { continue }
-
-            let featureReq = VNGenerateImageFeaturePrintRequest()
-            if #available(macOS 14.0, *) {
-                featureReq.revision = VNGenerateImageFeaturePrintRequestRevision2
+            guard let embedding = FaceIdentityEmbedder.shared.embedding(in: cg, face: face) else {
+                continue
             }
-            featureReq.imageCropAndScaleOption = .scaleFill
-            guard (try? VNImageRequestHandler(cgImage: alignedCrop).perform([featureReq])) != nil,
-                  let fpObs = featureReq.results?.first,
-                  let featureVec = Self.normalizedFeatureVector(from: fpObs)
-            else { continue }
 
-            let landmarkVec = Self.extractLandmarkVector(face: face, imageSize: CGSize(width: imgW, height: imgH))
-            let quality = face.faceCaptureQuality ?? Self.fallbackQuality(minPx: minPx, yaw: face.yaw?.floatValue ?? 0)
             let yaw = face.yaw?.floatValue ?? 0
             let roll = face.roll?.floatValue ?? 0
+            let quality = face.faceCaptureQuality ?? fallbackQuality(minPx: minPx, yaw: yaw)
 
             detected.append(FaceRecord(
                 id: UUID().uuidString,
@@ -370,8 +727,8 @@ actor InsightsEngine {
                 x: padded.minX, y: padded.minY, w: padded.width, h: padded.height,
                 tx: b.minX, ty: b.minY, tw: b.width, th: b.height,
                 print: nil,
-                featureVec: featureVec,
-                landmarkVec: landmarkVec,
+                featureVec: embedding,
+                landmarkVec: nil,
                 quality: quality,
                 yaw: yaw,
                 roll: roll,
@@ -381,313 +738,82 @@ actor InsightsEngine {
         return detected
     }
 
-    /// Rotates the image around the face center so the eye line is horizontal, crops tightly to the
-    /// inner face (forehead/brows through chin, cheek to cheek — excluding background and clothes),
-    /// applies gentle shadow/highlight balancing, and renders to 224x224.
-    private func makeAlignedFaceCrop(baseCI: CIImage, imageSize: CGSize, face: VNFaceObservation) -> CGImage? {
-        let w = imageSize.width, h = imageSize.height
-        let b = face.boundingBox
-        let boxCenter = CGPoint(x: b.midX * w, y: b.midY * h)
-
-        var pivot = boxCenter
-        var angle: CGFloat = CGFloat(face.roll?.doubleValue ?? 0)
-        var cropRect: CGRect
-
-        if let lm = face.landmarks,
-           let rightEyeCenter = Self.eyeCenter(pupil: lm.rightPupil, eye: lm.rightEye, imageSize: imageSize),
-           let leftEyeCenter = Self.eyeCenter(pupil: lm.leftPupil, eye: lm.leftEye, imageSize: imageSize) {
-            let dx = leftEyeCenter.x - rightEyeCenter.x
-            let dy = leftEyeCenter.y - rightEyeCenter.y
-            let iod = hypot(dx, dy)
-            if iod > 8 {
-                pivot = CGPoint(x: (leftEyeCenter.x + rightEyeCenter.x) * 0.5,
-                                y: (leftEyeCenter.y + rightEyeCenter.y) * 0.5)
-                angle = atan2(dy, dx)
-                // Inner face centered horizontally on eyes: brow-to-chin & cheek-to-cheek.
-                cropRect = CGRect(
-                    x: pivot.x - 1.15 * iod,
-                    y: pivot.y - 1.45 * iod,
-                    width: 2.30 * iod,
-                    height: 2.25 * iod
-                )
-            } else {
-                cropRect = CGRect(
-                    x: (b.minX + b.width * 0.06) * w,
-                    y: (b.minY + b.height * 0.04) * h,
-                    width: b.width * 0.88 * w,
-                    height: b.height * 0.90 * h
-                )
-            }
-        } else {
-            cropRect = CGRect(
-                x: (b.minX + b.width * 0.06) * w,
-                y: (b.minY + b.height * 0.04) * h,
-                width: b.width * 0.88 * w,
-                height: b.height * 0.90 * h
-            )
-        }
-
-        guard cropRect.width >= 12, cropRect.height >= 12 else { return nil }
-
-        // Rotate image around pivot by -angle so eye line is horizontal.
-        let rotate = CGAffineTransform(translationX: pivot.x, y: pivot.y)
-            .rotated(by: -angle)
-            .translatedBy(x: -pivot.x, y: -pivot.y)
-
-        let rotated = baseCI.clampedToExtent().transformed(by: rotate)
-        var cropped = rotated.cropped(to: cropRect)
-
-        // Translate crop origin to (0, 0) and scale cleanly to 224x224.
-        let targetSize: CGFloat = 224
-        let toOrigin = CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY)
-        let scale = CGAffineTransform(scaleX: targetSize / cropRect.width, y: targetSize / cropRect.height)
-        cropped = cropped.transformed(by: toOrigin.concatenating(scale))
-
-        // Gentle shadow/highlight balancing so dark indoor & bright outdoor photos match cleanly.
-        if let balanced = CIFilter(name: "CIHighlightShadowAdjust") {
-            balanced.setValue(cropped, forKey: kCIInputImageKey)
-            balanced.setValue(0.22, forKey: "inputShadowAmount")
-            balanced.setValue(0.92, forKey: "inputHighlightAmount")
-            if let out = balanced.outputImage { cropped = out }
-        }
-
-        let targetRect = CGRect(x: 0, y: 0, width: targetSize, height: targetSize)
-        return ciContext.createCGImage(cropped.cropped(to: targetRect), from: targetRect)
-    }
-
-    private static func eyeCenter(
-        pupil: VNFaceLandmarkRegion2D?,
-        eye: VNFaceLandmarkRegion2D?,
-        imageSize: CGSize
-    ) -> CGPoint? {
-        let region = (pupil?.pointCount ?? 0) > 0 ? pupil : eye
-        guard let region, region.pointCount > 0 else { return nil }
-        let pts = region.pointsInImage(imageSize: imageSize)
-        var sx: CGFloat = 0, sy: CGFloat = 0
-        for i in 0..<region.pointCount {
-            sx += pts[i].x
-            sy += pts[i].y
-        }
-        return CGPoint(x: sx / CGFloat(region.pointCount), y: sy / CGFloat(region.pointCount))
-    }
-
-    private static func normalizedFeatureVector(from obs: VNFeaturePrintObservation) -> [Float]? {
-        guard obs.elementType == .float else { return nil }
-        let floats = obs.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-        guard !floats.isEmpty else { return nil }
-        return l2Normalize(floats)
-    }
-
-    private static func fallbackQuality(minPx: Float, yaw: Float) -> Float {
+    nonisolated private static func fallbackQuality(minPx: Float, yaw: Float) -> Float {
         let sizeScore = min(1.0, max(0.15, (minPx - 24) / 110))
         let poseScore = max(0.2, 1.0 - abs(yaw) / 1.4)
         return sizeScore * poseScore
     }
 
-    /// Extracts a 20-D mean-centered, L2-normalized facial proportion vector invariant to
-    /// scale, position, and head roll.
-    private static func extractLandmarkVector(face: VNFaceObservation, imageSize: CGSize) -> [Float]? {
-        guard let lm = face.landmarks,
-              let rEye = eyeCenter(pupil: lm.rightPupil, eye: lm.rightEye, imageSize: imageSize),
-              let lEye = eyeCenter(pupil: lm.leftPupil, eye: lm.leftEye, imageSize: imageSize)
-        else { return nil }
-
-        let dx = lEye.x - rEye.x
-        let dy = lEye.y - rEye.y
-        let iod = hypot(dx, dy)
-        guard iod > 10 else { return nil }
-
-        let mid = CGPoint(x: (lEye.x + rEye.x) * 0.5, y: (lEye.y + rEye.y) * 0.5)
-        let angle = atan2(dy, dx)
-        let align = CGAffineTransform(translationX: mid.x, y: mid.y)
-            .rotated(by: -angle)
-            .translatedBy(x: -mid.x, y: -mid.y)
-
-        func normPoints(_ region: VNFaceLandmarkRegion2D?) -> [CGPoint] {
-            guard let region, region.pointCount > 0 else { return [] }
-            let raw = region.pointsInImage(imageSize: imageSize)
-            return (0..<region.pointCount).map { i in
-                let p = raw[i].applying(align)
-                return CGPoint(x: (p.x - mid.x) / iod, y: (p.y - mid.y) / iod)
-            }
-        }
-
-        func span(_ pts: [CGPoint]) -> (w: Float, h: Float, cx: Float, cy: Float, minY: Float, maxY: Float)? {
-            guard !pts.isEmpty else { return nil }
-            var minX = CGFloat.greatestFiniteMagnitude, maxX = -CGFloat.greatestFiniteMagnitude
-            var minY = CGFloat.greatestFiniteMagnitude, maxY = -CGFloat.greatestFiniteMagnitude
-            var sx: CGFloat = 0, sy: CGFloat = 0
-            for p in pts {
-                minX = min(minX, p.x); maxX = max(maxX, p.x)
-                minY = min(minY, p.y); maxY = max(maxY, p.y)
-                sx += p.x; sy += p.y
-            }
-            let c = CGFloat(pts.count)
-            return (Float(maxX - minX), Float(maxY - minY), Float(sx / c), Float(sy / c), Float(minY), Float(maxY))
-        }
-
-        let rEyePts = normPoints(lm.rightEye)
-        let lEyePts = normPoints(lm.leftEye)
-        let rBrowPts = normPoints(lm.rightEyebrow)
-        let lBrowPts = normPoints(lm.leftEyebrow)
-        let nosePts = normPoints(lm.nose)
-        let crestPts = normPoints(lm.noseCrest)
-        let mouthPts = normPoints(lm.outerLips)
-        let contourPts = normPoints(lm.faceContour)
-
-        let rEyeS = span(rEyePts), lEyeS = span(lEyePts)
-        let rBrowS = span(rBrowPts), lBrowS = span(lBrowPts)
-        let noseS = span(nosePts), crestS = span(crestPts)
-        let mouthS = span(mouthPts), contourS = span(contourPts)
-
-        func widthAtY(_ targetY: Float, tol: Float = 0.28) -> Float? {
-            let near = contourPts.filter { abs(Float($0.y) - targetY) <= tol }
-            guard let minX = near.map(\.x).min(), let maxX = near.map(\.x).max(), near.count >= 2 else { return nil }
-            return Float(maxX - minX)
-        }
-
-        // Approximate average human ratios so vector deviations highlight individual facial proportions.
-        let mean: [Float] = [
-            0.44, 0.44, 0.14, 0.14, // eye widths & heights
-            0.25, 0.25, 0.06, 0.06, // brow heights & arches
-            0.70, 0.56, 0.62, 1.04, // nose length, width, eye-to-nose, eye-to-mouth
-            0.78, 0.26, 0.30, 1.54, // mouth width, height, philtrum gap, eye-to-chin
-            2.05, 1.65, 0.95, 1.33  // cheek/jaw/chin widths & face aspect
-        ]
-
-        let rBrowArch: Float? = rBrowPts.count >= 3
-            ? Float(rBrowPts[rBrowPts.count / 2].y) - Float((rBrowPts.first!.y + rBrowPts.last!.y) * 0.5)
-            : nil
-        let lBrowArch: Float? = lBrowPts.count >= 3
-            ? Float(lBrowPts[lBrowPts.count / 2].y) - Float((lBrowPts.first!.y + lBrowPts.last!.y) * 0.5)
-            : nil
-
-        let chinY = contourS.map { abs($0.minY) }
-        let cheekW = widthAtY(-0.45) ?? contourS?.w
-        let jawW = widthAtY(-0.95)
-        let chinW = widthAtY(-1.28)
-        let philtrum: Float? = (noseS != nil && mouthS != nil) ? max(0, noseS!.minY - mouthS!.maxY) : nil
-
-        let raw: [Float?] = [
-            rEyeS?.w, lEyeS?.w, rEyeS?.h, lEyeS?.h,
-            (rBrowS != nil && rEyeS != nil) ? (rBrowS!.cy - rEyeS!.cy) : nil,
-            (lBrowS != nil && lEyeS != nil) ? (lBrowS!.cy - lEyeS!.cy) : nil,
-            rBrowArch, lBrowArch,
-            crestS?.h ?? noseS?.h,
-            noseS?.w,
-            noseS.map { abs($0.cy) },
-            mouthS.map { abs($0.cy) },
-            mouthS?.w, mouthS?.h,
-            philtrum,
-            chinY,
-            cheekW, jawW, chinW,
-            (cheekW != nil && chinY != nil && chinY! > 0.4) ? (cheekW! / chinY!) : nil
-        ]
-
-        var centered = [Float](repeating: 0, count: mean.count)
-        var validCount = 0
-        for i in 0..<mean.count {
-            if let v = raw[i], v.isFinite {
-                centered[i] = v - mean[i]
-                validCount += 1
-            }
-        }
-        guard validCount >= 10 else { return nil }
-        return l2Normalize(centered)
-    }
-
     // MARK: - Distance & Vector Math
 
-    private static func l2Normalize(_ v: [Float]) -> [Float] {
+    nonisolated static func l2Normalize(_ v: [Float]) -> [Float]? {
         var sumSq: Float = 0
-        for x in v { sumSq += x * x }
+        vDSP_svesq(v, 1, &sumSq, vDSP_Length(v.count))
         let norm = sqrt(sumSq)
-        guard norm > 1e-6 else { return v }
-        let inv = 1 / norm
-        return v.map { $0 * inv }
+        guard norm > 1e-6, norm.isFinite else { return nil }
+        var out = [Float](repeating: 0, count: v.count)
+        var divisor = norm
+        vDSP_vsdiv(v, 1, &divisor, &out, 1, vDSP_Length(v.count))
+        return out
     }
 
-    private static func l2Distance(_ a: [Float], _ b: [Float]) -> Float {
-        guard a.count == b.count, !a.isEmpty else { return 2.0 }
+    private static func cosineDistance(_ a: [Float], _ b: [Float]) -> Float {
+        let n = min(a.count, b.count)
+        guard n > 0 else { return 2.0 }
         var dot: Float = 0
-        for i in 0..<a.count { dot += a[i] * b[i] }
-        return sqrt(max(0, 2 - 2 * dot))
+        vDSP_dotpr(a, 1, b, 1, &dot, vDSP_Length(n))
+        return max(0, min(2.0, 1.0 - dot))
     }
 
     private static func weightedCentroid(faces: [FaceRecord], weights: [Float]) -> [Float]? {
-        guard let firstVec = faces.first(where: { $0.featureVec != nil })?.featureVec else { return nil }
-        var acc = [Float](repeating: 0, count: firstVec.count)
+        guard let dim = faces.first?.featureVec?.count, dim > 0 else { return nil }
+        var sum = [Float](repeating: 0, count: dim)
         var used = 0
-        for (face, w) in zip(faces, weights) {
-            guard let v = face.featureVec, v.count == acc.count else { continue }
-            for i in 0..<acc.count { acc[i] += v[i] * w }
+        for (i, f) in faces.enumerated() {
+            guard let v = f.featureVec, v.count == dim else { continue }
+            let w = i < weights.count ? weights[i] : 1.0
+            for j in 0..<dim { sum[j] += v[j] * w }
             used += 1
         }
         guard used > 0 else { return nil }
-        return l2Normalize(acc)
-    }
-
-    private static func weightedLandmarkCentroid(faces: [FaceRecord], weights: [Float]) -> [Float]? {
-        guard let firstVec = faces.first(where: { $0.landmarkVec != nil })?.landmarkVec else { return nil }
-        var acc = [Float](repeating: 0, count: firstVec.count)
-        var used = 0
-        for (face, w) in zip(faces, weights) {
-            guard let v = face.landmarkVec, v.count == acc.count, abs(face.yaw ?? 0) < 0.55 else { continue }
-            for i in 0..<acc.count { acc[i] += v[i] * w }
-            used += 1
-        }
-        guard used > 0 else { return nil }
-        return l2Normalize(acc)
+        return l2Normalize(sum)
     }
 
     private static func faceDistance(_ a: FaceRecord, _ b: FaceRecord) -> Float {
         guard let fa = a.featureVec, let fb = b.featureVec else { return 2.0 }
-        let fDist = l2Distance(fa, fb)
-        let yawA = abs(a.yaw ?? 0), yawB = abs(b.yaw ?? 0)
-        if let la = a.landmarkVec, let lb = b.landmarkVec, yawA < 0.52, yawB < 0.52 {
-            let lDist = min(1.1, l2Distance(la, lb) * 0.42)
-            return 0.72 * fDist + 0.28 * lDist
-        }
-        // Slight penalty for extreme profile / missing landmark geometry.
-        return fDist + (max(yawA, yawB) > 0.65 ? 0.045 : 0.015)
+        let d = cosineDistance(fa, fb)
+        let maxYaw = max(abs(a.yaw ?? 0), abs(b.yaw ?? 0))
+        return d + (maxYaw > 0.72 ? 0.025 : 0)
     }
 
     private static func prototypeDistance(
         face: FaceRecord,
         centroidFeature: [Float],
-        centroidLandmark: [Float]?,
         prototypes: [FaceRecord],
         referenceIDs: Set<String>
     ) -> Float {
         guard let fv = face.featureVec else { return 2.0 }
-        let centF = l2Distance(fv, centroidFeature)
-        let yaw = abs(face.yaw ?? 0)
-        let centComp: Float
-        if let cl = centroidLandmark, let fl = face.landmarkVec, yaw < 0.52 {
-            let centL = min(1.1, l2Distance(fl, cl) * 0.42)
-            centComp = 0.72 * centF + 0.28 * centL
-        } else {
-            centComp = centF + (yaw > 0.65 ? 0.045 : 0.015)
-        }
-
+        let centD = cosineDistance(fv, centroidFeature)
         var bestProto = Float.greatestFiniteMagnitude
         var bestRef = Float.greatestFiniteMagnitude
         for p in prototypes {
-            let d = faceDistance(face, p)
+            guard let pv = p.featureVec else { continue }
+            let d = cosineDistance(fv, pv)
             if d < bestProto { bestProto = d }
             if referenceIDs.contains(p.id), d < bestRef { bestRef = d }
         }
-
-        let blended = 0.55 * centComp + 0.45 * bestProto
+        let yawPenalty: Float = abs(face.yaw ?? 0) > 0.72 ? 0.025 : 0
+        let blended = 0.62 * centD + 0.38 * (bestProto < Float.greatestFiniteMagnitude ? bestProto : centD) + yawPenalty
         if bestRef < Float.greatestFiniteMagnitude {
-            return min(blended, bestRef + 0.02)
+            return min(blended, bestRef + 0.025)
         }
         return blended
     }
 
     private static func confidencePercent(distance: Float, threshold: Float) -> Double {
-        // Maps distance ~0.20 -> 99%, threshold -> ~72%, threshold+0.12 -> ~42%
-        let norm = Double((distance - 0.20) / max(0.15, threshold - 0.20))
+        // Cosine distance: ~0.12 (88% cosine sim) -> 99%, threshold -> 72%, threshold+0.12 -> 42%.
+        let span = max(0.14, threshold - 0.12)
+        let norm = Double((distance - 0.12) / span)
         let conf = 0.99 - norm * 0.27
         return min(0.99, max(0.15, conf))
     }
@@ -702,11 +828,10 @@ actor InsightsEngine {
 
     func people(existingItemIDs: Set<String>) -> [Person] {
         ensureLoaded()
-        let faces = data.faces.filter { existingItemIDs.contains($0.itemID) && $0.featureVec != nil }
+        let faces = data.faces.filter { existingItemIDs.contains($0.itemID) && ($0.featureVec?.count ?? 0) == 128 }
         guard !faces.isEmpty else { return [] }
         let facesByID = Dictionary(faces.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
-        // Collect known people (explicitly named, calibrated, or have confirmed/reference anchors).
         var knownIDs = Set<String>()
         for id in data.names.keys { knownIDs.insert(resolveMerge(id)) }
         for (id, cal) in data.calibrations where cal.isCalibrated || !cal.referenceFaceIDs.isEmpty || !cal.confirmedFaceIDs.isEmpty {
@@ -723,7 +848,6 @@ actor InsightsEngine {
             var anchors: [FaceRecord]
             var rejectedFaces: [FaceRecord]
             var centroidF: [Float]
-            var centroidL: [Float]?
         }
 
         var knownModels: [KnownModel] = []
@@ -731,7 +855,6 @@ actor InsightsEngine {
 
         for pid in knownIDs.sorted() {
             var cal = data.calibrations[pid] ?? PersonCalibration()
-            // Also gather anchors from any merged sources.
             for (src, _) in data.merges where resolveMerge(src) == pid {
                 if let sub = data.calibrations[src] {
                     cal.referenceFaceIDs.append(contentsOf: sub.referenceFaceIDs)
@@ -745,33 +868,34 @@ actor InsightsEngine {
             var confirmedSet = Set(cal.confirmedFaceIDs.filter { facesByID[$0] != nil }).union(refSet)
             confirmedSet.subtract(rejectedSet)
 
-            // If a named person was migrated or named before confirming faces, seed from their ID face.
             var anchorFaces: [FaceRecord] = confirmedSet.compactMap { facesByID[$0] }
             if anchorFaces.isEmpty, let rootFace = facesByID[pid], !rejectedSet.contains(pid) {
                 anchorFaces = [rootFace]
             }
             guard !anchorFaces.isEmpty else { continue }
 
-            // Also include high-confidence natural neighbors of the root face if user hasn't
-            // explicitly confirmed multiple faces yet, so rejecting a single outlier never shrinks a group.
+            // Expand single-anchor seeds with clear high-confidence neighbors to prevent drift.
             if confirmedSet.count <= 1, let root = anchorFaces.first {
                 let extra = faces.filter { f in
                     f.id != root.id && !rejectedSet.contains(f.id)
-                    && (f.quality ?? 0.5) >= 0.30 && abs(f.yaw ?? 0) < 0.5
-                    && Self.faceDistance(f, root) < 0.39
-                }.prefix(4)
+                    && (f.quality ?? 0.5) >= 0.28 && abs(f.yaw ?? 0) < 0.50
+                    && Self.faceDistance(f, root) <= 0.36
+                }
+                .sorted { Self.faceDistance($0, root) < Self.faceDistance($1, root) }
+                .prefix(6)
                 anchorFaces.append(contentsOf: extra)
             }
 
-            let weights: [Float] = anchorFaces.map { refSet.contains($0.id) ? 2.0 : 1.0 }
+            let weights: [Float] = anchorFaces.map {
+                refSet.contains($0.id) ? 2.0 : (confirmedSet.contains($0.id) ? 1.2 : 1.0)
+            }
             guard let centF = Self.weightedCentroid(faces: anchorFaces, weights: weights) else { continue }
-            let centL = Self.weightedLandmarkCentroid(faces: anchorFaces, weights: weights)
 
             let prototypes = Array(anchorFaces.sorted {
                 let ra = refSet.contains($0.id), rb = refSet.contains($1.id)
                 if ra != rb { return ra }
                 return ($0.quality ?? 0) > ($1.quality ?? 0)
-            }.prefix(8))
+            }.prefix(10))
 
             let rejectedFaces = cal.rejectedFaceIDs.compactMap { facesByID[$0] }
 
@@ -784,33 +908,33 @@ actor InsightsEngine {
                 skippedSet: Set(cal.skippedFaceIDs),
                 anchors: prototypes,
                 rejectedFaces: rejectedFaces,
-                centroidF: centF,
-                centroidL: centL
+                centroidF: centF
             ))
             claimedByKnown.formUnion(confirmedSet)
         }
 
-        // Track assigned members and doubts for known people.
         var knownMembers: [String: [(face: FaceRecord, dist: Float)]] = [:]
         var knownDoubts: [String: [DoubtMatch]] = [:]
 
-        // First add explicitly confirmed / seed faces.
         for model in knownModels {
             for fid in model.confirmedSet {
                 if let f = facesByID[fid] {
-                    let d = Self.prototypeDistance(face: f, centroidFeature: model.centroidF,
-                                                   centroidLandmark: model.centroidL,
-                                                   prototypes: model.anchors, referenceIDs: model.refSet)
-                    knownMembers[model.id, default: []].append((f, min(d, 0.25)))
+                    let d = Self.prototypeDistance(
+                        face: f,
+                        centroidFeature: model.centroidF,
+                        prototypes: model.anchors,
+                        referenceIDs: model.refSet
+                    )
+                    knownMembers[model.id, default: []].append((f, min(d, 0.22)))
                 }
             }
             if model.confirmedSet.isEmpty, let root = facesByID[model.id], !model.rejectedSet.contains(model.id) {
                 claimedByKnown.insert(root.id)
-                knownMembers[model.id, default: []].append((root, 0.20))
+                knownMembers[model.id, default: []].append((root, 0.16))
             }
         }
 
-        // Match remaining faces against known people first.
+        // Phase 1: Match remaining faces against known people.
         var remainingFaces: [FaceRecord] = []
         for face in faces where !claimedByKnown.contains(face.id) {
             var scores: [(idx: Int, dist: Float)] = []
@@ -819,14 +943,13 @@ actor InsightsEngine {
                 var d = Self.prototypeDistance(
                     face: face,
                     centroidFeature: model.centroidF,
-                    centroidLandmark: model.centroidL,
                     prototypes: model.anchors,
                     referenceIDs: model.refSet
                 )
-                // Negative exemplar guard: if close to a rejected face for this person, push outward.
+                // Negative exemplar repulsion: if closer to a rejected lookalike than the person, push outward.
                 if let minRej = model.rejectedFaces.map({ Self.faceDistance(face, $0) }).min(),
-                   minRej < d + 0.02, minRej < 0.44 {
-                    d += 0.08
+                   minRej < d + 0.025, minRej < 0.48 {
+                    d += 0.12
                 }
                 scores.append((idx, d))
             }
@@ -846,13 +969,12 @@ actor InsightsEngine {
             let acceptT = model.cal.acceptThreshold
             let doubtT = model.cal.doubtUpperThreshold
 
-            let poseBlocked = !model.cal.includeSideProfiles && (yaw > 0.62 || quality < 0.20)
+            let poseBlocked = !model.cal.includeSideProfiles && (yaw > 0.65 || quality < 0.18)
             let competingID: String? = (second != nil && marginToSecond < 0.045) ? knownModels[second!.idx].id : nil
 
             if !poseBlocked && best.dist <= acceptT {
                 knownMembers[model.id, default: []].append((face, best.dist))
-                // Borderline or ambiguous auto-match? Also invite user confirmation unless skipped!
-                let borderline = best.dist > acceptT - 0.032 || competingID != nil || quality < 0.20 || minPx < 32
+                let borderline = best.dist > acceptT - 0.032 || competingID != nil || quality < 0.18 || minPx < 30
                 if borderline && !model.skippedSet.contains(face.id) {
                     let reason = Self.doubtReason(distance: best.dist, threshold: acceptT,
                                                   yaw: yaw, quality: quality, minPx: minPx,
@@ -867,7 +989,6 @@ actor InsightsEngine {
                 }
             } else {
                 remainingFaces.append(face)
-                // Borderline miss -> ask user!
                 if best.dist <= doubtT && !model.skippedSet.contains(face.id) {
                     let reason = Self.doubtReason(distance: best.dist, threshold: acceptT,
                                                   yaw: yaw, quality: quality, minPx: minPx,
@@ -880,7 +1001,6 @@ actor InsightsEngine {
                         reason: reason, isCurrentlyInGroup: false, competingPersonID: competingID
                     ))
                 }
-                // Also surface to close second candidate if near doubt zone.
                 if let second, second.dist <= knownModels[second.idx].cal.doubtUpperThreshold {
                     let m2 = knownModels[second.idx]
                     if !m2.skippedSet.contains(face.id) && best.dist > acceptT {
@@ -899,10 +1019,13 @@ actor InsightsEngine {
             }
         }
 
-        // Quality-first prototype clustering for remaining unknown faces.
+        // Phase 2: Two-stage clustering for remaining unknown faces:
+        //   Stage 2a: Quality-first tight core seeding (prevents chaining).
+        //   Stage 2b: Agglomerative merge of compatible clusters (unifies smiling/lighting variants).
+        //   Stage 2c: Final centroid reassignment & doubt surfacing.
         let sortedUnknown = remainingFaces.sorted { a, b in
-            let qa = (a.quality ?? 0.4) - abs(a.yaw ?? 0) * 0.35 + min(1.0, (a.minFacePixels ?? 40) / 140) * 0.25
-            let qb = (b.quality ?? 0.4) - abs(b.yaw ?? 0) * 0.35 + min(1.0, (b.minFacePixels ?? 40) / 140) * 0.25
+            let qa = (a.quality ?? 0.4) - abs(a.yaw ?? 0) * 0.30 + min(1.0, (a.minFacePixels ?? 40) / 120) * 0.22
+            let qb = (b.quality ?? 0.4) - abs(b.yaw ?? 0) * 0.30 + min(1.0, (b.minFacePixels ?? 40) / 120) * 0.22
             if qa != qb { return qa > qb }
             return a.id < b.id
         }
@@ -911,12 +1034,101 @@ actor InsightsEngine {
             var members: [(face: FaceRecord, dist: Float)]
             var prototypes: [FaceRecord]
             var centroidF: [Float]
-            var centroidL: [Float]?
         }
 
         var clusters: [UnknownCluster] = []
-        let defaultAccept: Float = 0.445
-        let defaultDoubtUpper: Float = 0.525
+        let coreAccept: Float = 0.455
+        let defaultAccept: Float = 0.495
+        let defaultDoubtUpper: Float = 0.575
+
+        for face in sortedUnknown {
+            let quality = face.quality ?? 0.4
+            let yaw = abs(face.yaw ?? 0)
+            let minPx = face.minFacePixels ?? 40
+
+            var bestIdx = -1
+            var bestDist = Float.greatestFiniteMagnitude
+            for (ci, c) in clusters.enumerated() {
+                let d = Self.prototypeDistance(
+                    face: face,
+                    centroidFeature: c.centroidF,
+                    prototypes: c.prototypes,
+                    referenceIDs: []
+                )
+                if d < bestDist { bestDist = d; bestIdx = ci }
+            }
+
+            if bestIdx >= 0 && bestDist <= coreAccept {
+                clusters[bestIdx].members.append((face, bestDist))
+                if quality >= 0.24 && yaw < 0.55 && minPx >= 28 && clusters[bestIdx].prototypes.count < 10 {
+                    clusters[bestIdx].prototypes.append(face)
+                    let p = clusters[bestIdx].prototypes
+                    let w = p.map { max(0.3, $0.quality ?? 0.4) }
+                    if let cf = Self.weightedCentroid(faces: p, weights: w) {
+                        clusters[bestIdx].centroidF = cf
+                    }
+                }
+            } else if quality >= 0.14 && minPx >= 26, let fv = face.featureVec {
+                clusters.append(UnknownCluster(
+                    members: [(face, 0.0)],
+                    prototypes: [face],
+                    centroidF: fv
+                ))
+            }
+        }
+
+        // Stage 2b: Agglomerative cluster merging so split clusters of the same person unite cleanly.
+        func clusterQualityScore(_ f: FaceRecord) -> Float {
+            (f.quality ?? 0.4) - abs(f.yaw ?? 0) * 0.30 + min(1.0, (f.minFacePixels ?? 40) / 120) * 0.20
+        }
+
+        while clusters.count > 1 {
+            var bestPair: (i: Int, j: Int, score: Float)?
+            for i in 0..<(clusters.count - 1) {
+                for j in (i + 1)..<clusters.count {
+                    let cd = Self.cosineDistance(clusters[i].centroidF, clusters[j].centroidF)
+                    guard cd <= 0.485 else { continue }
+
+                    var minProto = Float.greatestFiniteMagnitude
+                    var sumProto: Float = 0
+                    var pairs = 0
+                    for pa in clusters[i].prototypes {
+                        guard let va = pa.featureVec else { continue }
+                        for pb in clusters[j].prototypes {
+                            guard let vb = pb.featureVec else { continue }
+                            let pd = Self.cosineDistance(va, vb)
+                            if pd < minProto { minProto = pd }
+                            sumProto += pd
+                            pairs += 1
+                        }
+                    }
+                    let meanProto = pairs > 0 ? sumProto / Float(pairs) : cd
+                    guard minProto <= 0.455, meanProto <= 0.535 else { continue }
+
+                    let mergeScore = 0.65 * cd + 0.35 * minProto
+                    if bestPair == nil || mergeScore < bestPair!.score {
+                        bestPair = (i, j, mergeScore)
+                    }
+                }
+            }
+
+            guard let merge = bestPair else { break }
+            let keep = clusters[merge.i].members.count >= clusters[merge.j].members.count ? merge.i : merge.j
+            let drop = keep == merge.i ? merge.j : merge.i
+
+            clusters[keep].members.append(contentsOf: clusters[drop].members)
+            let combinedProtos = (clusters[keep].prototypes + clusters[drop].prototypes)
+                .sorted { clusterQualityScore($0) > clusterQualityScore($1) }
+            clusters[keep].prototypes = Array(combinedProtos.prefix(10))
+            let w = clusters[keep].prototypes.map { max(0.3, $0.quality ?? 0.4) }
+            if let cf = Self.weightedCentroid(faces: clusters[keep].prototypes, weights: w) {
+                clusters[keep].centroidF = cf
+            }
+            clusters.remove(at: drop)
+        }
+
+        // Stage 2c: Reassign all remaining unknown faces cleanly against the merged cluster centroids.
+        for i in clusters.indices { clusters[i].members.removeAll() }
         var unknownDoubtsByCluster: [Int: [DoubtMatch]] = [:]
 
         for face in sortedUnknown {
@@ -930,26 +1142,16 @@ actor InsightsEngine {
                 let d = Self.prototypeDistance(
                     face: face,
                     centroidFeature: c.centroidF,
-                    centroidLandmark: c.centroidL,
                     prototypes: c.prototypes,
                     referenceIDs: []
                 )
                 if d < bestDist { bestDist = d; bestIdx = ci }
             }
 
-            if bestIdx >= 0 && bestDist <= defaultAccept {
+            guard bestIdx >= 0 else { continue }
+            if bestDist <= defaultAccept {
                 clusters[bestIdx].members.append((face, bestDist))
-                // Only clear frontal faces update prototypes/centroid to prevent cluster drift.
-                if quality >= 0.28 && yaw < 0.55 && minPx >= 34 && clusters[bestIdx].prototypes.count < 7 {
-                    clusters[bestIdx].prototypes.append(face)
-                    let p = clusters[bestIdx].prototypes
-                    let w = [Float](repeating: 1.0, count: p.count)
-                    if let cf = Self.weightedCentroid(faces: p, weights: w) {
-                        clusters[bestIdx].centroidF = cf
-                        clusters[bestIdx].centroidL = Self.weightedLandmarkCentroid(faces: p, weights: w)
-                    }
-                }
-                if bestDist > defaultAccept - 0.03 || quality < 0.20 {
+                if bestDist > defaultAccept - 0.03 || quality < 0.18 {
                     unknownDoubtsByCluster[bestIdx, default: []].append(DoubtMatch(
                         faceID: face.id, itemID: face.itemID, faceRect: face.paddedRect,
                         distance: bestDist,
@@ -960,27 +1162,16 @@ actor InsightsEngine {
                         isCurrentlyInGroup: true, competingPersonID: nil
                     ))
                 }
-            } else {
-                if bestIdx >= 0 && bestDist <= defaultDoubtUpper {
-                    unknownDoubtsByCluster[bestIdx, default: []].append(DoubtMatch(
-                        faceID: face.id, itemID: face.itemID, faceRect: face.paddedRect,
-                        distance: bestDist,
-                        confidence: Self.confidencePercent(distance: bestDist, threshold: defaultAccept),
-                        reason: Self.doubtReason(distance: bestDist, threshold: defaultAccept,
-                                                 yaw: yaw, quality: quality, minPx: minPx,
-                                                 competingName: nil, inGroup: false),
-                        isCurrentlyInGroup: false, competingPersonID: nil
-                    ))
-                }
-                // Only good-enough detections start a new cluster so blurry specks don't spawn ghost people.
-                if quality >= 0.16 && minPx >= 30, let fv = face.featureVec {
-                    clusters.append(UnknownCluster(
-                        members: [(face, 0.0)],
-                        prototypes: [face],
-                        centroidF: fv,
-                        centroidL: face.landmarkVec
-                    ))
-                }
+            } else if bestDist <= defaultDoubtUpper {
+                unknownDoubtsByCluster[bestIdx, default: []].append(DoubtMatch(
+                    faceID: face.id, itemID: face.itemID, faceRect: face.paddedRect,
+                    distance: bestDist,
+                    confidence: Self.confidencePercent(distance: bestDist, threshold: defaultAccept),
+                    reason: Self.doubtReason(distance: bestDist, threshold: defaultAccept,
+                                             yaw: yaw, quality: quality, minPx: minPx,
+                                             competingName: nil, inGroup: false),
+                    isCurrentlyInGroup: false, competingPersonID: nil
+                ))
             }
         }
 
@@ -989,7 +1180,6 @@ actor InsightsEngine {
 
         for model in knownModels {
             let rawMembers = knownMembers[model.id] ?? []
-            // Deduplicate if the same photo accidentally appears twice under one person, keeping best match.
             var bestPerItem: [String: (face: FaceRecord, dist: Float)] = [:]
             for m in rawMembers {
                 if let existing = bestPerItem[m.face.itemID], existing.dist <= m.dist { continue }
@@ -1038,7 +1228,7 @@ actor InsightsEngine {
         let usedByKnown = Set(knownModels.map(\.id))
         var usedIDs = usedByKnown
 
-        for (ci, c) in clusters.enumerated() {
+        for (ci, c) in clusters.enumerated() where !c.members.isEmpty {
             let rawRoot = resolveMerge(c.members[0].face.id)
             let cid: String
             if usedIDs.contains(rawRoot) {
@@ -1092,8 +1282,10 @@ actor InsightsEngine {
         }
 
         return result.sorted {
+            let na = $0.name != nil, nb = $1.name != nil
+            if na != nb { return na }
             if $0.itemIDs.count != $1.itemIDs.count { return $0.itemIDs.count > $1.itemIDs.count }
-            return $0.id < $1.id
+            return ($0.name ?? $0.id) < ($1.name ?? $1.id)
         }
     }
 
@@ -1106,48 +1298,59 @@ actor InsightsEngine {
         competingName: String?,
         inGroup: Bool
     ) -> String {
-        if let competingName {
-            return "Also resembles \(competingName)"
+        if let competingName, !competingName.isEmpty {
+            return "Close match between this person and \(competingName)"
         }
-        if yaw > 0.60 {
-            return inGroup ? "Matched from side angle" : "Possible match (side angle)"
+        if yaw > 0.65 {
+            return "Side-angle profile"
         }
         if minPx < 34 || quality < 0.22 {
-            return inGroup ? "Matched at low detail" : "Possible match (low detail)"
+            return "Small or low-detail face"
         }
-        if distance <= threshold {
-            return "Borderline confidence"
+        if inGroup && distance > threshold - 0.032 {
+            return "Borderline confidence — please confirm"
         }
-        return "Needs confirmation"
+        return "Possible match just outside threshold"
     }
 
-    // MARK: - People Calibration & Feedback Actions
+    // MARK: - People Mutations & Calibration
 
     func rename(_ id: String, to name: String) {
         ensureLoaded()
-        data.names[id] = name
+        let key = resolveMerge(id)
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            data.names.removeValue(forKey: key)
+        } else {
+            data.names[key] = trimmed
+        }
         save()
     }
 
-    func merge(_ id: String, into target: String) {
+    func merge(_ fromID: String, into toID: String) {
         ensureLoaded()
-        guard id != target else { return }
-        data.merges[id] = target
-        if data.names[target] == nil, let n = data.names[id] { data.names[target] = n }
-        data.names[id] = nil
+        let src = resolveMerge(fromID), dst = resolveMerge(toID)
+        guard src != dst else { return }
+        if data.names[dst] == nil, let n = data.names[src] { data.names[dst] = n }
+        data.names.removeValue(forKey: src)
 
-        var targetCal = data.calibrations[target] ?? PersonCalibration()
-        if let srcCal = data.calibrations[id] {
-            for f in srcCal.referenceFaceIDs where !targetCal.referenceFaceIDs.contains(f) && targetCal.referenceFaceIDs.count < 8 {
-                targetCal.referenceFaceIDs.append(f)
+        if let srcCal = data.calibrations[src] {
+            var dstCal = data.calibrations[dst] ?? PersonCalibration()
+            for fid in srcCal.confirmedFaceIDs where !dstCal.confirmedFaceIDs.contains(fid) {
+                dstCal.confirmedFaceIDs.append(fid)
             }
-            for f in srcCal.confirmedFaceIDs where !targetCal.confirmedFaceIDs.contains(f) {
-                targetCal.confirmedFaceIDs.append(f)
+            for fid in srcCal.referenceFaceIDs where !dstCal.referenceFaceIDs.contains(fid) && dstCal.referenceFaceIDs.count < 8 {
+                dstCal.referenceFaceIDs.append(fid)
             }
-            targetCal.isCalibrated = targetCal.isCalibrated || srcCal.isCalibrated
-            data.calibrations[target] = targetCal
-            data.calibrations[id] = nil
+            for fid in srcCal.rejectedFaceIDs where !dstCal.rejectedFaceIDs.contains(fid) {
+                dstCal.rejectedFaceIDs.append(fid)
+            }
+            dstCal.isCalibrated = dstCal.isCalibrated || srcCal.isCalibrated
+            data.calibrations[dst] = dstCal
+            data.calibrations.removeValue(forKey: src)
         }
+
+        data.merges[src] = dst
         save()
     }
 
@@ -1160,13 +1363,11 @@ actor InsightsEngine {
         if !cal.confirmedFaceIDs.contains(faceID) {
             cal.confirmedFaceIDs.append(faceID)
         }
-        // Promote early clear confirmations as reference faces automatically (up to 4).
         if cal.referenceFaceIDs.count < 4, !cal.referenceFaceIDs.contains(faceID),
            let face = data.faces.first(where: { $0.id == faceID }),
            (face.quality ?? 0.5) >= 0.28, abs(face.yaw ?? 0) < 0.55 {
             cal.referenceFaceIDs.append(faceID)
         }
-        // Remove conflicting confirmation from any other person.
         for otherID in data.calibrations.keys where otherID != pid {
             data.calibrations[otherID]?.confirmedFaceIDs.removeAll { $0 == faceID }
             data.calibrations[otherID]?.referenceFaceIDs.removeAll { $0 == faceID }
@@ -1315,7 +1516,7 @@ actor InsightsEngine {
             for m in p.members { ownerByFaceID[m.faceID] = p.id }
         }
         return data.faces
-            .filter { existingItemIDs.contains($0.itemID) && $0.featureVec != nil }
+            .filter { existingItemIDs.contains($0.itemID) && ($0.featureVec?.count ?? 0) == 128 }
             .sorted { ($0.quality ?? 0) > ($1.quality ?? 0) }
             .map { face in
                 DetectedFaceSummary(

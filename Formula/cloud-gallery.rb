@@ -18,6 +18,9 @@ class CloudGallery < Formula
 
     cp "#{bin_path}/CloudGallery", app/"Contents/MacOS/CloudGallery"
     cp "Resources/AppIcon.icns", app/"Contents/Resources/AppIcon.icns"
+    if File.directory?("Sources/CloudGallery/Resources/SFaceEmbedder.mlmodelc")
+      cp_r "Sources/CloudGallery/Resources/SFaceEmbedder.mlmodelc", app/"Contents/Resources/SFaceEmbedder.mlmodelc"
+    end
 
     icon_keys = "<key>CFBundleIconFile</key><string>AppIcon</string>"
     if File.directory?("Design/AppIcon.icon") && which("xcrun")

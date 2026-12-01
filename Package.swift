@@ -7,7 +7,10 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "CloudGallery",
-            path: "Sources/CloudGallery"
+            path: "Sources/CloudGallery",
+            resources: [
+                .copy("Resources/SFaceEmbedder.mlmodelc")
+            ]
         )
     ]
 )
