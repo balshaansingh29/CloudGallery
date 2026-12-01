@@ -110,6 +110,11 @@ struct ContentView: View {
                     .tint(accent.color)
             }
         }
+        .onChange(of: store.calibratingPersonID) { oldValue, newValue in
+            if oldValue != nil && newValue == nil {
+                store.reconcileAfterCalibration()
+            }
+        }
         .alert(albumPromptTitle, isPresented: Binding(
             get: { store.albumPrompt != nil },
             set: { if !$0 { store.albumPrompt = nil } })
@@ -382,6 +387,13 @@ struct SidebarView: View {
                         .badge(node.count)
                         .help(node.path.isEmpty ? node.name : node.path)
                         .tag(node.selection)
+                        .contextMenu {
+                            if !node.path.isEmpty {
+                                Button("Ignore Folder “\(node.name)”", systemImage: "folder.badge.minus") {
+                                    store.ignoreFolder(accountID: node.accountID, path: node.path)
+                                }
+                            }
+                        }
                     }
                     if store.albums.count > limit {
                         Button {

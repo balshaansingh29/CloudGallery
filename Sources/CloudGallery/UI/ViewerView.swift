@@ -15,6 +15,7 @@ struct ViewerView: View {
     @State private var scrollAccum: CGSize = .zero
     @State private var scrollArmed = true
     @State private var showInfo = false
+    @State private var highlightedFaceRect: CGRect?
     @State private var livePlayer: AVPlayer?
     @State private var isPlayingLive = false
     @State private var showFilmstrip = true
@@ -45,6 +46,24 @@ struct ViewerView: View {
                         Image(nsImage: image)
                             .resizable()
                             .scaledToFit()
+                            .overlay {
+                                if let r = highlightedFaceRect {
+                                    GeometryReader { imgGeo in
+                                        let box = CGRect(
+                                            x: r.minX * imgGeo.size.width,
+                                            y: (1 - r.maxY) * imgGeo.size.height,
+                                            width: r.width * imgGeo.size.width,
+                                            height: r.height * imgGeo.size.height
+                                        )
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(Color.yellow, lineWidth: 2.5)
+                                            .shadow(color: .black.opacity(0.65), radius: 3)
+                                            .frame(width: max(14, box.width), height: max(14, box.height))
+                                            .position(x: box.midX, y: box.midY)
+                                    }
+                                    .allowsHitTesting(false)
+                                }
+                            }
                             .padding(EdgeInsets(top: 24, leading: 24, bottom: 28, trailing: 24))
                             .id(item.id)
                             .transition(.asymmetric(
@@ -100,8 +119,8 @@ struct ViewerView: View {
                 )
 
                 if showInfo {
-                    InfoPanel(item: item)
-                        .frame(width: 290)
+                    InfoPanel(item: item, highlightedFaceRect: $highlightedFaceRect)
+                        .frame(width: 300)
                         .transition(.move(edge: .trailing))
                 }
             }
@@ -137,6 +156,10 @@ struct ViewerView: View {
         .onKeyPress(.leftArrow) { store.stepViewer(-1); return .handled }
         .onKeyPress(.rightArrow) { store.stepViewer(1); return .handled }
         .onKeyPress(.escape) { store.closeViewer(); return .handled }
+        .onKeyPress(characters: CharacterSet(charactersIn: "iI")) { _ in
+            withAnimation(.fluid) { showInfo.toggle() }
+            return .handled
+        }
         .onKeyPress(.space) {
             guard let player else { return .ignored }
             if player.timeControlStatus == .playing { player.pause() } else { player.play() }
@@ -145,9 +168,16 @@ struct ViewerView: View {
         .animation(.easeInOut(duration: 0.2), value: showInfo)
         .animation(.easeInOut(duration: 0.15), value: isPlayingLive)
         .animation(.easeOut(duration: 0.2), value: isLoading)
-        .task(id: item.id + "|" + (item.versionTag ?? "")) { await load() }
+        .task(id: item.id + "|" + (item.versionTag ?? "")) {
+            highlightedFaceRect = nil
+            await load()
+        }
         .onAppear {
             focused = true
+            if store.openViewerWithInfo {
+                showInfo = true
+                store.openViewerWithInfo = false
+            }
             installScrollMonitor()
             installMouseMonitor()
             showFilmstrip = true
@@ -272,6 +302,10 @@ struct ViewerView: View {
                     Menu {
                         AddToAlbumMenu(items: [item])
                         ShareExportButtons(items: [item])
+                        Divider()
+                        Button("Ignore Folder “\(store.folderDisplayName(for: item))”", systemImage: "folder.badge.minus") {
+                            store.ignoreFolder(for: item)
+                        }
                     } label: {
                         Image(systemName: "square.and.arrow.up")
                     }
@@ -484,54 +518,206 @@ struct ViewerView: View {
 
 struct InfoPanel: View {
     let item: MediaItem
+    @Binding var highlightedFaceRect: CGRect?
     @Environment(LibraryStore.self) private var store
+    @State private var faces: [ItemFacePreview] = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Info").font(.headline)
-            row("Name", item.name)
-            row("Date", item.date.formatted(date: .abbreviated, time: .shortened))
-            if let w = item.width, let h = item.height { row("Dimensions", "\(w) × \(h)") }
-            if let clip = store.liveVideo(for: item) {
-                row("Live Photo", "Yes — \(ByteCountFormatter.string(fromByteCount: clip.size, countStyle: .file)) motion clip")
-            }
-            row("Size", ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
-            if let account = store.account(for: item) {
-                row("Source", "\(account.kind.title) — \(account.displayName)")
-            }
-            row("Folder", item.folder.isEmpty ? "Top level" : item.folder)
-            let recognized = store.peopleInItem(item)
-            if !recognized.isEmpty {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Info").font(.headline)
+                row("Name", item.name)
+                row("Date", item.date.formatted(date: .abbreviated, time: .shortened))
+                if let w = item.width, let h = item.height { row("Dimensions", "\(w) × \(h)") }
+                if let clip = store.liveVideo(for: item) {
+                    row("Live Photo", "Yes — \(ByteCountFormatter.string(fromByteCount: clip.size, countStyle: .file)) motion clip")
+                }
+                row("Size", ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
+                if let account = store.account(for: item) {
+                    row("Source", "\(account.kind.title) — \(account.displayName)")
+                }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("People").font(.caption).foregroundStyle(.white.opacity(0.6))
-                    ForEach(recognized) { person in
-                        Button {
-                            store.closeViewer()
-                            store.selection = .person(person.id)
-                        } label: {
-                            HStack(spacing: 8) {
-                                PersonAvatar(person: person, size: 22)
-                                Text(store.displayName(person)).font(.callout)
-                                Spacer()
-                                if person.doubtCount > 0 {
-                                    Text("\(person.doubtCount)?")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.orange)
-                                }
-                            }
+                    row("Folder", item.folder.isEmpty ? "Top level" : item.folder)
+                    Button {
+                        store.ignoreFolder(for: item)
+                    } label: {
+                        Label("Ignore This Folder", systemImage: "folder.badge.minus")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Hide all photos from “\(store.folderDisplayName(for: item))” (restore anytime in Settings)")
+                }
+
+                if !faces.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("People in Photo")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.6))
+                            Spacer()
+                            Text("\(faces.count)")
+                                .font(.caption2.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(.white.opacity(0.55))
                         }
-                        .buttonStyle(.plain)
+
+                        ForEach(faces) { face in
+                            facePreviewRow(face)
+                        }
                     }
                 }
             }
-            Spacer()
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .padding(18)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .foregroundStyle(.white)
         .glassSurface(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .padding(.top, 64)
         .padding([.trailing, .bottom], 12)
+        .task(id: item.id) {
+            faces = await store.facePreviews(for: item)
+        }
+        .onChange(of: store.people) {
+            Task { faces = await store.facePreviews(for: item) }
+        }
+        .onDisappear { highlightedFaceRect = nil }
+    }
+
+    @ViewBuilder
+    private func facePreviewRow(_ face: ItemFacePreview) -> some View {
+        let matchedPerson = face.personID.flatMap { store.person(withID: $0) }
+        let doubtPerson = face.doubtPersonID.flatMap { store.person(withID: $0) }
+        let borderColor: Color = {
+            if face.isReference { return .yellow }
+            if face.isConfirmed { return .green }
+            if matchedPerson != nil { return .white.opacity(0.35) }
+            if doubtPerson != nil { return .orange }
+            return .white.opacity(0.2)
+        }()
+
+        HStack(spacing: 10) {
+            FaceCropImage(itemID: face.itemID, faceRect: face.faceRect)
+                .frame(width: 42, height: 42)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(borderColor, lineWidth: (face.isReference || face.isConfirmed || doubtPerson != nil) ? 2 : 1)
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                if let person = matchedPerson {
+                    Text(store.displayName(person))
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text(face.isReference ? "Anchor" : (face.isConfirmed ? "Confirmed" : "Matched"))
+                            .font(.caption2)
+                            .foregroundStyle(face.isReference ? .yellow : (face.isConfirmed ? .green : .white.opacity(0.6)))
+                        if person.doubtCount > 0 {
+                            Text("• \(person.doubtCount)?")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                } else if let person = doubtPerson {
+                    let pct = Int(((face.doubtConfidence ?? 0.5) * 100).rounded())
+                    Text("Is this \(store.displayName(person))?")
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    Text("\(pct)% match • borderline")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("Unrecognized")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                    Text("Tap Assign to label")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if let person = matchedPerson {
+                Menu {
+                    Button("Show Photos of \(store.displayName(person))") {
+                        store.closeViewer()
+                        store.selection = .person(person.id)
+                    }
+                    Button("Calibrate \(store.displayName(person))…") {
+                        store.openCalibration(for: person, startAtDoubts: person.doubtCount > 0)
+                    }
+                    if !face.isConfirmed {
+                        Button("Confirm This Is \(store.displayName(person))") {
+                            Task { await store.confirmFace(face.faceID, for: person.id) }
+                        }
+                    }
+                    Divider()
+                    Button("Not \(store.displayName(person))", role: .destructive) {
+                        Task { await store.rejectFace(face.faceID, from: person.id) }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.body)
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            } else if let person = doubtPerson {
+                HStack(spacing: 4) {
+                    Button {
+                        Task { await store.confirmFace(face.faceID, for: person.id) }
+                    } label: {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Confirm \(store.displayName(person))")
+
+                    Button {
+                        Task { await store.rejectFace(face.faceID, from: person.id) }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.red.opacity(0.9))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Not \(store.displayName(person))")
+                }
+            } else if !store.people.isEmpty {
+                Menu {
+                    ForEach(store.people.prefix(15)) { p in
+                        Button(store.displayName(p)) {
+                            Task { await store.addReferenceFace(face.faceID, to: p.id) }
+                        }
+                    }
+                } label: {
+                    Text("Assign")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(.white.opacity(0.16), in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+        }
+        .padding(7)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .onHover { inside in
+            highlightedFaceRect = inside ? face.faceRect : nil
+        }
+        .onTapGesture {
+            if let person = matchedPerson {
+                store.closeViewer()
+                store.selection = .person(person.id)
+            } else if let person = doubtPerson {
+                store.openCalibration(for: person, startAtDoubts: true)
+            }
+        }
     }
 
     private func row(_ label: String, _ value: String) -> some View {

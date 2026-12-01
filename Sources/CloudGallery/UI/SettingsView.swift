@@ -14,6 +14,8 @@ struct SettingsView: View {
                 .tabItem { Label("Appearance", systemImage: "paintbrush") }
             SourcesView(showsDone: false)
                 .tabItem { Label("Sources", systemImage: "externaldrive.connected.to.line.below") }
+            HiddenSettings()
+                .tabItem { Label("Hidden", systemImage: "eye.slash") }
             AboutSettings()
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
@@ -348,5 +350,101 @@ private struct AboutSettings: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+private struct HiddenSettings: View {
+    @Environment(LibraryStore.self) private var store
+
+    var body: some View {
+        Form {
+            Section {
+                if store.hiddenPeople.isEmpty {
+                    Text("No hidden people. Right-click a person in the sidebar or click Hide in Calibration to hide them from People.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.hiddenPeople) { person in
+                        HStack(spacing: 12) {
+                            PersonAvatar(person: person, size: 34)
+                                .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(store.displayName(person))
+                                    .font(.callout.weight(.medium))
+                                    .lineLimit(1)
+                                Text("\(person.itemIDs.count) \(person.itemIDs.count == 1 ? "photo" : "photos")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Show Again") {
+                                Task { await store.unhidePerson(person.id) }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text(store.hiddenPeople.isEmpty ? "Hidden People" : "Hidden People (\(store.hiddenPeople.count))")
+                    Spacer()
+                    if !store.hiddenPeople.isEmpty {
+                        Button("Show All") {
+                            Task { await store.unhideAllPeople() }
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                }
+            }
+
+            Section {
+                if store.ignoredFolders.isEmpty {
+                    Text("No ignored folders. Right-click any photo and choose Ignore Folder to hide photos from that folder.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.ignoredFolders) { folder in
+                        let accountName = store.accounts.first { $0.id == folder.accountID }?.displayName ?? "Source"
+                        let itemCount = store.hiddenItemCount(in: folder)
+                        HStack(spacing: 12) {
+                            Image(systemName: "folder.badge.minus")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, height: 34)
+                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(folder.displayName)
+                                    .font(.callout.weight(.medium))
+                                    .lineLimit(1)
+                                Text("\(accountName) • \(folder.path.isEmpty ? "Top level" : folder.path) • \(itemCount) \(itemCount == 1 ? "item" : "items")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                            Button("Show Again") {
+                                store.unignoreFolder(folder)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text(store.ignoredFolders.isEmpty ? "Ignored Folders" : "Ignored Folders (\(store.ignoredFolders.count))")
+                    Spacer()
+                    if !store.ignoredFolders.isEmpty {
+                        Button("Show All") {
+                            store.unignoreAllFolders()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
     }
 }

@@ -53,7 +53,7 @@ enum UpdateState: Equatable {
 final class AppUpdater {
     static let shared = AppUpdater()
     static let repoSlug = "balshaansingh29/CloudGallery"
-    static let fallbackVersion = "1.2.2"
+    static let fallbackVersion = "1.2.3"
 
     var state: UpdateState = .idle
     var activeSheet: UpdaterSheet?

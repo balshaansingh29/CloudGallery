@@ -290,6 +290,7 @@ struct GridCell: View {
                 let targets = store.targets(for: item)
                 Button("Open") { store.openViewer(item) }
                 Button("Peek") { store.peek(item) }
+                Button("Get Info") { store.openViewer(item, showInfo: true) }
                 Button("Edit…") { store.beginEditing(item) }
                 Divider()
                 AddToAlbumMenu(items: targets)
@@ -325,6 +326,9 @@ struct GridCell: View {
                 Divider()
                 Button(isFavorite ? "Remove from Favorites" : "Add to Favorites") {
                     store.toggleFavorite(item)
+                }
+                Button("Ignore Folder “\(store.folderDisplayName(for: item))”", systemImage: "folder.badge.minus") {
+                    store.ignoreFolder(for: item)
                 }
                 Divider()
                 Button(targets.count > 1 ? "Move \(targets.count) Items to Trash" : "Move to Trash",

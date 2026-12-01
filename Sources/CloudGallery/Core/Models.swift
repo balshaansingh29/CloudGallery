@@ -31,6 +31,23 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+struct IgnoredFolder: Codable, Hashable, Identifiable, Sendable {
+    var accountID: String
+    var path: String
+
+    var id: String { accountID + "|" + path }
+
+    var displayName: String {
+        path.isEmpty ? "Top level" : (path as NSString).lastPathComponent
+    }
+
+    func matches(_ item: MediaItem) -> Bool {
+        guard item.accountID == accountID else { return false }
+        if path.isEmpty { return item.folder.isEmpty }
+        return item.folder == path || item.folder.hasPrefix(path + "/")
+    }
+}
+
 struct Account: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var kind: ProviderKind

@@ -294,6 +294,7 @@ struct PersistedCatalog: Codable {
     var cursors: [String: String]
     var favorites: [String]
     var userAlbums: [UserAlbum]?
+    var ignoredFolders: [IgnoredFolder]?
 }
 
 enum CatalogFile {
@@ -347,7 +348,14 @@ final class LibraryStore {
     private(set) var userAlbums: [UserAlbum] = []
     private(set) var duplicateGroups: [DuplicateGroup] = []
     private(set) var isScanningDuplicates = false
+    private(set) var duplicateProgress: String? = nil
+    var duplicateOptions = DuplicateScanOptions()
+    private(set) var dismissedDuplicateGroupIDs: Set<String> = []
+    @ObservationIgnored private var duplicateGeneration = 0
+    @ObservationIgnored private var duplicateScanTask: Task<Void, Never>?
     private(set) var people: [Person] = []
+    private(set) var hiddenPeople: [Person] = []
+    private(set) var ignoredFolders: [IgnoredFolder] = []
     private(set) var placeGroups: [PlaceGroup] = []
     private(set) var insightsStatus: String?
     @ObservationIgnored private var peopleMembers: [String: Set<String>] = [:]
@@ -358,6 +366,7 @@ final class LibraryStore {
     var showAllPlaces = false
     var calibratingPersonID: String?
     @ObservationIgnored var calibrationStartAtDoubts = false
+    @ObservationIgnored var openViewerWithInfo = false
 
     // Derived (rebuilt off-main)
     private(set) var sections: [MediaSection] = []
@@ -383,10 +392,12 @@ final class LibraryStore {
     @ObservationIgnored private var index = LibraryIndex()
     @ObservationIgnored private var indexGeneration = 0
     @ObservationIgnored private var viewGeneration = 0
+    @ObservationIgnored private var peopleGeneration = 0
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var rebuildTask: Task<Void, Never>?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var autoSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var applyPeopleTask: Task<Void, Never>?
     @ObservationIgnored private var lastCloudSync = Date.distantPast
     @ObservationIgnored private var recentlyDeletedIDs: Set<String> = []
 
@@ -438,6 +449,7 @@ final class LibraryStore {
             cursors = p.cursors
             favorites = Set(p.favorites)
             userAlbums = p.userAlbums ?? []
+            ignoredFolders = p.ignoredFolders ?? []
         }
         isLoaded = true
         ShareExport.cleanStaging()
@@ -482,7 +494,8 @@ final class LibraryStore {
             let snapshot = PersistedCatalog(
                 accounts: self.accounts, items: Array(self.itemsByID.values),
                 cursors: self.cursors, favorites: Array(self.favorites),
-                userAlbums: self.userAlbums)
+                userAlbums: self.userAlbums,
+                ignoredFolders: self.ignoredFolders.isEmpty ? nil : self.ignoredFolders)
             await Task.detached(priority: .utility) { try? CatalogFile.write(snapshot) }.value
         }
     }
@@ -504,7 +517,10 @@ final class LibraryStore {
     func rebuild(refreshInsightsNow: Bool = false) {
         indexGeneration += 1
         let gen = indexGeneration
-        let items = Array(itemsByID.values)
+        let ignored = self.ignoredFolders
+        let items = ignored.isEmpty
+            ? Array(itemsByID.values)
+            : itemsByID.values.filter { item in !ignored.contains { $0.matches(item) } }
         let names = Dictionary(accounts.map { ($0.id, $0.displayName) }, uniquingKeysWith: { a, _ in a })
 
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -612,6 +628,7 @@ final class LibraryStore {
         itemsByID = itemsByID.filter { $0.value.accountID != account.id }
         cursors[account.id] = nil
         syncStates[account.id] = nil
+        ignoredFolders.removeAll { $0.accountID == account.id }
         if case .account(let id)? = selection, id == account.id { selection = .all }
         if case .folder(let id, _)? = selection, id == account.id { selection = .all }
         rebuild()
@@ -700,15 +717,19 @@ final class LibraryStore {
         scheduleSave()
     }
 
-    func openViewer(_ item: MediaItem) {
+    func openViewer(_ item: MediaItem, showInfo: Bool = false) {
         peekItemID = nil
         cursorID = item.id
         selectedID = item.id
         selectedIDs = [item.id]
+        openViewerWithInfo = showInfo
         viewerItemID = item.id
     }
 
-    func closeViewer() { viewerItemID = nil }
+    func closeViewer() {
+        openViewerWithInfo = false
+        viewerItemID = nil
+    }
 
     func neighbor(of item: MediaItem, delta: Int) -> MediaItem? {
         guard let i = flatIndex[item.id] else { return nil }
@@ -906,13 +927,140 @@ final class LibraryStore {
         people.filter { peopleMembers[$0.id]?.contains(item.id) == true }
     }
 
+    func facePreviews(for item: MediaItem) async -> [ItemFacePreview] {
+        await InsightsEngine.shared.facesInItem(item.id, currentPeople: people)
+    }
+
     func displayName(_ person: Person) -> String {
-        person.name ?? "Person \((people.firstIndex { $0.id == person.id } ?? 0) + 1)"
+        if let n = person.name { return n }
+        if let i = people.firstIndex(where: { $0.id == person.id }) { return "Person \(i + 1)" }
+        if let hi = hiddenPeople.firstIndex(where: { $0.id == person.id }) { return "Hidden Person \(hi + 1)" }
+        return "Person"
     }
 
     func openCalibration(for person: Person, startAtDoubts: Bool = false) {
         calibrationStartAtDoubts = startAtDoubts || !person.doubts.isEmpty
         calibratingPersonID = person.id
+    }
+
+    func hidePerson(_ person: Person) async {
+        peopleGeneration += 1
+        if let idx = people.firstIndex(where: { $0.id == person.id }) {
+            let removed = people.remove(at: idx)
+            if !hiddenPeople.contains(where: { $0.id == removed.id }) {
+                hiddenPeople.append(removed)
+            }
+        } else if !hiddenPeople.contains(where: { $0.id == person.id }) {
+            hiddenPeople.append(person)
+        }
+        peopleMembers[person.id] = nil
+        if selection == .person(person.id) { selection = .all }
+        if calibratingPersonID == person.id { calibratingPersonID = nil }
+        await InsightsEngine.shared.hidePerson(person.id)
+        scheduleApplyPeople()
+    }
+
+    func unhidePerson(_ personID: String) async {
+        peopleGeneration += 1
+        let target = hiddenPeople.first { $0.id == personID }
+        if let idx = hiddenPeople.firstIndex(where: { $0.id == personID }) {
+            let restored = hiddenPeople.remove(at: idx)
+            if !people.contains(where: { $0.id == restored.id }) {
+                people.append(restored)
+                peopleMembers[restored.id] = Set(restored.itemIDs)
+            }
+        }
+        await InsightsEngine.shared.unhidePerson(personID, memberFaceIDs: target?.members.map(\.faceID) ?? [])
+        scheduleApplyPeople()
+    }
+
+    func unhideAllPeople() async {
+        peopleGeneration += 1
+        let restored = hiddenPeople
+        hiddenPeople = []
+        for p in restored where !people.contains(where: { $0.id == p.id }) {
+            people.append(p)
+            peopleMembers[p.id] = Set(p.itemIDs)
+        }
+        await InsightsEngine.shared.unhideAllPeople()
+        scheduleApplyPeople()
+    }
+
+    // MARK: Ignored Folders
+
+    func folderDisplayName(for item: MediaItem) -> String {
+        item.folder.isEmpty ? "Top level" : (item.folder as NSString).lastPathComponent
+    }
+
+    func hiddenItemCount(in folder: IgnoredFolder) -> Int {
+        itemsByID.values.reduce(0) { $0 + (folder.matches($1) ? 1 : 0) }
+    }
+
+    func ignoreFolder(for item: MediaItem) {
+        ignoreFolder(accountID: item.accountID, path: item.folder)
+    }
+
+    func ignoreFolder(accountID: String, path: String) {
+        let folder = IgnoredFolder(accountID: accountID, path: path)
+        guard !ignoredFolders.contains(where: { $0.id == folder.id }) else { return }
+        ignoredFolders.append(folder)
+
+        if case .folder(let sid, let spath)? = selection,
+           sid == accountID,
+           (path.isEmpty ? spath.isEmpty : (spath == path || spath.hasPrefix(path + "/"))) {
+            selection = .all
+        }
+
+        if let vid = viewerItemID, let vItem = itemsByID[vid], folder.matches(vItem) {
+            viewerItemID = nextSurvivingItemID(from: vItem, excluding: folder)
+            selectedID = viewerItemID
+            cursorID = viewerItemID
+            selectedIDs = viewerItemID.map { [$0] } ?? []
+        }
+        if let pid = peekItemID, let pItem = itemsByID[pid], folder.matches(pItem) {
+            peekItemID = nextSurvivingItemID(from: pItem, excluding: folder)
+        }
+        if let eid = editingItemID, let eItem = itemsByID[eid], folder.matches(eItem) {
+            editingItemID = nil
+        }
+        if let sid = selectedID, let sItem = itemsByID[sid], folder.matches(sItem) {
+            selectedID = nil
+        }
+        if let cid = cursorID, let cItem = itemsByID[cid], folder.matches(cItem) {
+            cursorID = nil
+        }
+        selectedIDs = selectedIDs.filter { id in
+            guard let item = itemsByID[id] else { return false }
+            return !folder.matches(item)
+        }
+
+        rebuild(refreshInsightsNow: true)
+        scheduleSave()
+    }
+
+    func unignoreFolder(_ folder: IgnoredFolder) {
+        let before = ignoredFolders.count
+        ignoredFolders.removeAll { $0.id == folder.id }
+        guard ignoredFolders.count != before else { return }
+        rebuild(refreshInsightsNow: true)
+        scheduleSave()
+    }
+
+    func unignoreAllFolders() {
+        guard !ignoredFolders.isEmpty else { return }
+        ignoredFolders.removeAll()
+        rebuild(refreshInsightsNow: true)
+        scheduleSave()
+    }
+
+    private func nextSurvivingItemID(from item: MediaItem, excluding folder: IgnoredFolder) -> String? {
+        var d = 1
+        while d < flat.count {
+            if let n = neighbor(of: item, delta: d), !folder.matches(n) { return n.id }
+            if let p = neighbor(of: item, delta: -d), !folder.matches(p) { return p.id }
+            d += 1
+        }
+        return nil
     }
 
     func promptRename(_ person: Person) {
@@ -932,34 +1080,197 @@ final class LibraryStore {
     }
 
     func confirmFace(_ faceID: String, for personID: String) async {
-        await InsightsEngine.shared.confirmFace(faceID, for: personID)
-        await applyPeople()
+        applyPeopleTask?.cancel()
+        optimisticallyConfirm(faceID, for: personID)
+        let gen = peopleGeneration
+        let ids = allPhotoIDs
+        let updated = await InsightsEngine.shared.confirmFaceAndRecalibrate(
+            faceID,
+            for: personID,
+            existingItemIDs: ids
+        )
+        guard peopleGeneration == gen else { return }
+        if let updated {
+            applySingleRecalibratedPerson(updated)
+        }
+        if calibratingPersonID != personID {
+            scheduleApplyPeople()
+        }
     }
 
     func rejectFace(_ faceID: String, from personID: String) async {
+        applyPeopleTask?.cancel()
+        var survivorID: String?
         if let person = person(withID: personID),
            person.calibration.confirmedFaceIDs.isEmpty,
            faceID == personID,
            let survivor = person.members.first(where: { $0.faceID != faceID }) {
-            await InsightsEngine.shared.confirmFace(survivor.faceID, for: personID)
+            survivorID = survivor.faceID
         }
-        await InsightsEngine.shared.rejectFace(faceID, from: personID)
-        await applyPeople()
+        optimisticallyReject(faceID, from: personID)
+        let gen = peopleGeneration
+        let ids = allPhotoIDs
+        let updated = await InsightsEngine.shared.rejectFaceAndRecalibrate(
+            faceID,
+            from: personID,
+            confirmingSurvivor: survivorID,
+            existingItemIDs: ids
+        )
+        guard peopleGeneration == gen else { return }
+        if let updated {
+            applySingleRecalibratedPerson(updated)
+        }
+        if calibratingPersonID != personID || updated == nil {
+            scheduleApplyPeople()
+        }
     }
 
     func skipDoubt(_ faceID: String, for personID: String) async {
+        peopleGeneration += 1
+        if let idx = people.firstIndex(where: { $0.id == personID }) {
+            people[idx].doubts.removeAll { $0.faceID == faceID }
+            if !people[idx].calibration.skippedFaceIDs.contains(faceID) {
+                people[idx].calibration.skippedFaceIDs.append(faceID)
+            }
+        }
         await InsightsEngine.shared.skipDoubt(faceID, for: personID)
-        await applyPeople()
     }
 
     func toggleReferenceFace(_ faceID: String, for personID: String) async {
-        await InsightsEngine.shared.toggleReferenceFace(faceID, for: personID)
-        await applyPeople()
+        applyPeopleTask?.cancel()
+        optimisticallyToggleReference(faceID, for: personID)
+        let gen = peopleGeneration
+        let ids = allPhotoIDs
+        let updated = await InsightsEngine.shared.toggleReferenceFaceAndRecalibrate(
+            faceID,
+            for: personID,
+            existingItemIDs: ids
+        )
+        guard peopleGeneration == gen else { return }
+        if let updated {
+            applySingleRecalibratedPerson(updated)
+        }
+        if calibratingPersonID != personID {
+            scheduleApplyPeople()
+        }
     }
 
     func addReferenceFace(_ faceID: String, to personID: String) async {
-        await InsightsEngine.shared.addReferenceFace(faceID, to: personID)
-        await applyPeople()
+        applyPeopleTask?.cancel()
+        peopleGeneration += 1
+        let gen = peopleGeneration
+        let ids = allPhotoIDs
+        let updated = await InsightsEngine.shared.addReferenceFaceAndRecalibrate(
+            faceID,
+            to: personID,
+            existingItemIDs: ids
+        )
+        guard peopleGeneration == gen else { return }
+        if let updated {
+            applySingleRecalibratedPerson(updated)
+        }
+        if calibratingPersonID != personID {
+            scheduleApplyPeople()
+        }
+    }
+
+    func optimisticallyRestorePerson(_ snapshot: Person) {
+        peopleGeneration += 1
+        applySingleRecalibratedPerson(snapshot)
+    }
+
+    func undoCalibrationStep(for personID: String, snapshot: PersonCalibration?, optimisticPerson: Person? = nil) async {
+        applyPeopleTask?.cancel()
+        if let optimisticPerson {
+            optimisticallyRestorePerson(optimisticPerson)
+        } else {
+            peopleGeneration += 1
+        }
+        let gen = peopleGeneration
+        let ids = allPhotoIDs
+        let updated = await InsightsEngine.shared.restoreCalibrationAndRecalibrate(
+            snapshot,
+            for: personID,
+            existingItemIDs: ids
+        )
+        guard peopleGeneration == gen else { return }
+        if let updated {
+            applySingleRecalibratedPerson(updated)
+        }
+        if calibratingPersonID != personID {
+            scheduleApplyPeople()
+        }
+    }
+
+    private func optimisticallyConfirm(_ faceID: String, for personID: String) {
+        peopleGeneration += 1
+        guard let idx = people.firstIndex(where: { $0.id == personID }) else { return }
+        if let doubt = people[idx].doubts.first(where: { $0.faceID == faceID }),
+           !people[idx].members.contains(where: { $0.faceID == faceID }) {
+            people[idx].members.append(PersonFaceMember(
+                faceID: doubt.faceID, itemID: doubt.itemID, faceRect: doubt.faceRect,
+                distance: doubt.distance, quality: 0.4, yaw: 0,
+                isReference: false, isConfirmed: true
+            ))
+            if !people[idx].itemIDs.contains(doubt.itemID) {
+                people[idx].itemIDs.append(doubt.itemID)
+            }
+        } else if let mIdx = people[idx].members.firstIndex(where: { $0.faceID == faceID }) {
+            let m = people[idx].members[mIdx]
+            people[idx].members[mIdx] = PersonFaceMember(
+                faceID: m.faceID, itemID: m.itemID, faceRect: m.faceRect,
+                distance: m.distance, quality: m.quality, yaw: m.yaw,
+                isReference: m.isReference, isConfirmed: true
+            )
+        }
+        people[idx].doubts.removeAll { $0.faceID == faceID }
+        if !people[idx].calibration.confirmedFaceIDs.contains(faceID) {
+            people[idx].calibration.confirmedFaceIDs.append(faceID)
+        }
+        people[idx].calibration.isCalibrated = true
+    }
+
+    private func optimisticallyReject(_ faceID: String, from personID: String) {
+        peopleGeneration += 1
+        guard let idx = people.firstIndex(where: { $0.id == personID }) else { return }
+        people[idx].doubts.removeAll { $0.faceID == faceID }
+        people[idx].members.removeAll { $0.faceID == faceID }
+        let remainingItems = Set(people[idx].members.map(\.itemID))
+        people[idx].itemIDs = people[idx].itemIDs.filter { remainingItems.contains($0) }
+        people[idx].calibration.confirmedFaceIDs.removeAll { $0 == faceID }
+        people[idx].calibration.referenceFaceIDs.removeAll { $0 == faceID }
+        if !people[idx].calibration.rejectedFaceIDs.contains(faceID) {
+            people[idx].calibration.rejectedFaceIDs.append(faceID)
+        }
+        people[idx].calibration.isCalibrated = true
+    }
+
+    private func optimisticallyToggleReference(_ faceID: String, for personID: String) {
+        peopleGeneration += 1
+        guard let idx = people.firstIndex(where: { $0.id == personID }) else { return }
+        let isCurrentlyRef: Bool
+        if let refIdx = people[idx].calibration.referenceFaceIDs.firstIndex(of: faceID) {
+            people[idx].calibration.referenceFaceIDs.remove(at: refIdx)
+            isCurrentlyRef = false
+        } else {
+            if !people[idx].calibration.confirmedFaceIDs.contains(faceID) {
+                people[idx].calibration.confirmedFaceIDs.append(faceID)
+            }
+            if people[idx].calibration.referenceFaceIDs.count >= 8 {
+                people[idx].calibration.referenceFaceIDs.removeFirst()
+            }
+            people[idx].calibration.referenceFaceIDs.append(faceID)
+            isCurrentlyRef = true
+        }
+        if let mIdx = people[idx].members.firstIndex(where: { $0.faceID == faceID }) {
+            let m = people[idx].members[mIdx]
+            people[idx].members[mIdx] = PersonFaceMember(
+                faceID: m.faceID, itemID: m.itemID, faceRect: m.faceRect,
+                distance: m.distance, quality: m.quality, yaw: m.yaw,
+                isReference: isCurrentlyRef, isConfirmed: m.isConfirmed || isCurrentlyRef
+            )
+        }
+        people[idx].calibration.isCalibrated = true
     }
 
     func reassignFace(_ faceID: String, from oldPersonID: String?, to targetPersonID: String) async {
@@ -978,10 +1289,30 @@ final class LibraryStore {
     }
 
     func updateCalibration(for personID: String, sensitivity: Double, includeSideProfiles: Bool) async {
-        await InsightsEngine.shared.updateCalibration(
-            for: personID, sensitivity: sensitivity, includeSideProfiles: includeSideProfiles
+        applyPeopleTask?.cancel()
+        peopleGeneration += 1
+        if let idx = people.firstIndex(where: { $0.id == personID }) {
+            people[idx].calibration.sensitivity = min(max(sensitivity, 0), 1)
+            people[idx].calibration.includeSideProfiles = includeSideProfiles
+            people[idx].calibration.isCalibrated = true
+        }
+        let gen = peopleGeneration
+        let ids = allPhotoIDs
+        let updated = await InsightsEngine.shared.updateCalibrationAndRecalibrate(
+            for: personID,
+            sensitivity: sensitivity,
+            includeSideProfiles: includeSideProfiles,
+            existingItemIDs: ids
         )
-        await applyPeople()
+        guard peopleGeneration == gen else { return }
+        if let updated {
+            applySingleRecalibratedPerson(updated)
+            if calibratingPersonID != personID {
+                scheduleApplyPeople()
+            }
+        } else {
+            await applyPeople()
+        }
     }
 
     func resetCalibration(for personID: String) async {
@@ -1084,12 +1415,54 @@ final class LibraryStore {
         }
     }
 
+    func reconcileAfterCalibration() {
+        scheduleApplyPeople(delayNs: 0)
+    }
+
+    private func applySingleRecalibratedPerson(_ updated: Person) {
+        let newIDs = Set(updated.itemIDs)
+        let oldIDs = peopleMembers[updated.id]
+        if let idx = people.firstIndex(where: { $0.id == updated.id }) {
+            people[idx] = updated
+        } else if let hiddenIdx = hiddenPeople.firstIndex(where: { $0.id == updated.id }) {
+            hiddenPeople[hiddenIdx] = updated
+        }
+        peopleMembers[updated.id] = newIDs
+        if oldIDs != newIDs, case .person(let selectedID) = selection, selectedID == updated.id {
+            refilter()
+        }
+    }
+
+    private func scheduleApplyPeople(delayNs: UInt64 = 220_000_000) {
+        applyPeopleTask?.cancel()
+        applyPeopleTask = Task { [weak self] in
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.applyPeople()
+        }
+    }
+
     private func applyPeople() async {
+        peopleGeneration += 1
+        let gen = peopleGeneration
         let ids = Set(index.items.map(\.id))
-        let result = await Task.detached(priority: .utility) { await InsightsEngine.shared.people(existingItemIDs: ids) }.value
-        withAnimation(.fluid) {
-            people = result
-            peopleMembers = Dictionary(result.map { ($0.id, Set($0.itemIDs)) }, uniquingKeysWith: { a, b in a.union(b) })
+        let partitioned = await Task.detached(priority: .utility) {
+            await InsightsEngine.shared.peoplePartitioned(existingItemIDs: ids)
+        }.value
+        guard peopleGeneration == gen else { return }
+        let newMembers = Dictionary(partitioned.visible.map { ($0.id, Set($0.itemIDs)) }, uniquingKeysWith: { a, b in a.union(b) })
+        if calibratingPersonID != nil {
+            people = partitioned.visible
+            hiddenPeople = partitioned.hidden
+            peopleMembers = newMembers
+        } else {
+            withAnimation(.fluid) {
+                people = partitioned.visible
+                hiddenPeople = partitioned.hidden
+                peopleMembers = newMembers
+            }
         }
         if case .person? = selection { refilter() }
     }
@@ -1162,15 +1535,43 @@ final class LibraryStore {
     // MARK: Duplicates
 
     func scanDuplicates() {
-        guard !isScanningDuplicates else { return }
-        isScanningDuplicates = true
+        duplicateScanTask?.cancel()
+        duplicateGeneration += 1
+        let gen = duplicateGeneration
         let items = index.items
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let groups = DuplicateFinder.find(items)
-            await MainActor.run {
-                self?.duplicateGroups = groups
-                self?.isScanningDuplicates = false
+        let accts = accounts
+        let options = duplicateOptions
+        let dismissed = dismissedDuplicateGroupIDs
+        isScanningDuplicates = true
+        duplicateProgress = "Scanning…"
+
+        duplicateScanTask = Task { @MainActor [weak self] in
+            let groups = await DuplicateEngine.shared.find(
+                items: items,
+                accounts: accts,
+                options: options
+            ) { [weak self] _, _, status in
+                await MainActor.run {
+                    guard let self, self.duplicateGeneration == gen else { return }
+                    self.duplicateProgress = status
+                }
             }
+            guard !Task.isCancelled, let self, self.duplicateGeneration == gen else { return }
+            self.duplicateGroups = groups.filter { !dismissed.contains($0.id) }
+            self.isScanningDuplicates = false
+            self.duplicateProgress = nil
+        }
+    }
+
+    func applyDuplicateKeepRule(_ rule: DuplicateKeepRule) {
+        duplicateOptions.keepRule = rule
+        duplicateGroups = duplicateGroups.map { $0.sorted(by: rule) }
+    }
+
+    func dismissDuplicateGroup(_ group: DuplicateGroup) {
+        dismissedDuplicateGroupIDs.insert(group.id)
+        withAnimation(.fluid) {
+            duplicateGroups.removeAll { $0.id == group.id }
         }
     }
 
