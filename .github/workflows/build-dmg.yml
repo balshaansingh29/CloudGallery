@@ -6,8 +6,6 @@ on:
       version:
         description: "Version string (e.g. 1.0.1)"
         required: false
-  push:
-    tags: ["v*"]
 
 permissions:
   contents: write
