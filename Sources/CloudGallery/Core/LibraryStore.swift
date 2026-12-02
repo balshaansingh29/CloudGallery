@@ -438,6 +438,10 @@ final class LibraryStore {
     private(set) var faceScanProgress: ActivityProgress?
     private(set) var placesScanProgress: ActivityProgress?
     private(set) var onlineVideoScanProgress: OnlineVideoScanProgress?
+    private(set) var isOptimizingFaceData = false
+    private(set) var faceOptimizationProgress: Double = 0
+    private(set) var faceOptimizationStage: String?
+    private(set) var lastFaceOptimizationSummary: FaceDataOptimizationSummary?
     @ObservationIgnored private var peopleMembers: [String: Set<String>] = [:]
     @ObservationIgnored private var placeMembers: [String: Set<String>] = [:]
     @ObservationIgnored private var insightsTask: Task<Void, Never>?
@@ -450,6 +454,7 @@ final class LibraryStore {
     var calibratingPersonID: String?
     @ObservationIgnored var calibrationStartAtDoubts = false
     @ObservationIgnored var openViewerWithInfo = false
+    @ObservationIgnored var pendingViewerSeekTime: (itemID: String, seconds: Double)?
 
     // Derived (rebuilt off-main)
     private(set) var sections: [MediaSection] = []
@@ -899,17 +904,19 @@ final class LibraryStore {
         scheduleSave()
     }
 
-    func openViewer(_ item: MediaItem, showInfo: Bool = false) {
+    func openViewer(_ item: MediaItem, showInfo: Bool = false, seekTime: Double? = nil) {
         peekItemID = nil
         cursorID = item.id
         selectedID = item.id
         selectedIDs = [item.id]
         openViewerWithInfo = showInfo
+        pendingViewerSeekTime = seekTime.map { (item.id, max(0, $0)) }
         viewerItemID = item.id
     }
 
     func closeViewer() {
         openViewerWithInfo = false
+        pendingViewerSeekTime = nil
         viewerItemID = nil
     }
 
@@ -1475,7 +1482,8 @@ final class LibraryStore {
             if !people[idx].calibration.confirmedFaceIDs.contains(faceID) {
                 people[idx].calibration.confirmedFaceIDs.append(faceID)
             }
-            if people[idx].calibration.referenceFaceIDs.count >= 8 {
+            let maxRefs = max(4, people[idx].dataLimits.maxReferenceAnchors)
+            while people[idx].calibration.referenceFaceIDs.count >= maxRefs {
                 people[idx].calibration.referenceFaceIDs.removeFirst()
             }
             people[idx].calibration.referenceFaceIDs.append(faceID)
@@ -1508,12 +1516,24 @@ final class LibraryStore {
         await applyPeople()
     }
 
-    func updateCalibration(for personID: String, sensitivity: Double, includeSideProfiles: Bool) async {
+    func updateCalibration(
+        for personID: String,
+        sensitivity: Double,
+        includeSideProfiles: Bool,
+        lockReferenceAnchors: Bool? = nil,
+        dynamicThreshold: Bool? = nil
+    ) async {
         applyPeopleTask?.cancel()
         peopleGeneration += 1
         if let idx = people.firstIndex(where: { $0.id == personID }) {
             people[idx].calibration.sensitivity = min(max(sensitivity, 0), 1)
             people[idx].calibration.includeSideProfiles = includeSideProfiles
+            if let lockReferenceAnchors {
+                people[idx].calibration.lockReferenceAnchors = lockReferenceAnchors ? true : nil
+            }
+            if let dynamicThreshold {
+                people[idx].calibration.dynamicThreshold = dynamicThreshold ? nil : false
+            }
             people[idx].calibration.isCalibrated = true
         }
         let gen = peopleGeneration
@@ -1522,6 +1542,74 @@ final class LibraryStore {
             for: personID,
             sensitivity: sensitivity,
             includeSideProfiles: includeSideProfiles,
+            lockReferenceAnchors: lockReferenceAnchors,
+            dynamicThreshold: dynamicThreshold,
+            existingItemIDs: ids
+        )
+        guard peopleGeneration == gen else { return }
+        if let updated {
+            applySingleRecalibratedPerson(updated)
+            if calibratingPersonID != personID {
+                scheduleApplyPeople()
+            }
+        } else {
+            await applyPeople()
+        }
+    }
+
+    func setDynamicThreshold(_ enabled: Bool, for personID: String) async {
+        applyPeopleTask?.cancel()
+        peopleGeneration += 1
+        if let idx = people.firstIndex(where: { $0.id == personID }) {
+            people[idx].calibration.dynamicThreshold = enabled ? nil : false
+            people[idx].calibration.isCalibrated = true
+        }
+        let gen = peopleGeneration
+        let ids = allPhotoIDs
+        let updated = await InsightsEngine.shared.setDynamicThresholdAndRecalibrate(
+            enabled,
+            for: personID,
+            existingItemIDs: ids
+        )
+        guard peopleGeneration == gen else { return }
+        if let updated {
+            applySingleRecalibratedPerson(updated)
+        }
+        if calibratingPersonID != personID {
+            scheduleApplyPeople()
+        }
+    }
+
+    func setAnchorsLocked(_ locked: Bool, for personID: String) async {
+        applyPeopleTask?.cancel()
+        peopleGeneration += 1
+        if let idx = people.firstIndex(where: { $0.id == personID }) {
+            people[idx].calibration.lockReferenceAnchors = locked ? true : nil
+            people[idx].calibration.isCalibrated = true
+        }
+        let gen = peopleGeneration
+        let ids = allPhotoIDs
+        let updated = await InsightsEngine.shared.setAnchorsLockedAndRecalibrate(
+            locked,
+            for: personID,
+            existingItemIDs: ids
+        )
+        guard peopleGeneration == gen else { return }
+        if let updated {
+            applySingleRecalibratedPerson(updated)
+        }
+        if calibratingPersonID != personID {
+            scheduleApplyPeople()
+        }
+    }
+
+    func autoPickReferenceAnchors(for personID: String) async {
+        applyPeopleTask?.cancel()
+        peopleGeneration += 1
+        let gen = peopleGeneration
+        let ids = allPhotoIDs
+        let updated = await InsightsEngine.shared.autoPickReferenceAnchorsAndRecalibrate(
+            for: personID,
             existingItemIDs: ids
         )
         guard peopleGeneration == gen else { return }
@@ -1618,12 +1706,60 @@ final class LibraryStore {
         await applyPeople()
     }
 
+    func faceDataSizeBytes() async -> Int64 {
+        await InsightsEngine.shared.faceDataSizeBytes()
+    }
+
+    @discardableResult
+    func optimizeFaceData() async -> FaceDataOptimizationSummary? {
+        guard !isOptimizingFaceData else { return nil }
+        isOptimizingFaceData = true
+        faceOptimizationProgress = 0
+        faceOptimizationStage = "Preparing face data…"
+        defer {
+            isOptimizingFaceData = false
+            faceOptimizationStage = nil
+        }
+        let ids = allPhotoIDs
+        let onProgress: @Sendable (Double, String) async -> Void = { @MainActor [weak self] frac, stage in
+            self?.faceOptimizationProgress = frac
+            self?.faceOptimizationStage = stage
+        }
+        let summary = await Task.detached(priority: .userInitiated) {
+            await InsightsEngine.shared.optimizeFaceData(existingItemIDs: ids, progress: onProgress)
+        }.value
+        faceOptimizationProgress = 0.98
+        faceOptimizationStage = "Updating people library…"
+        lastFaceOptimizationSummary = summary
+        await applyPeople()
+        await refreshOnlineVideoScanProgress()
+        faceOptimizationProgress = 1.0
+        return summary
+    }
+
+    func resetPeopleAndPlaces() async {
+        insightsTask?.cancel()
+        insightsTask = nil
+        insightsStatus = nil
+        faceScanProgress = nil
+        placesScanProgress = nil
+        faceOptimizationProgress = 0
+        faceOptimizationStage = nil
+        lastFaceOptimizationSummary = nil
+        await InsightsEngine.shared.reset()
+        await applyPeople()
+        await refreshOnlineVideoScanProgress()
+    }
+
     func rescanFacesPreservingNames() async {
         insightsTask?.cancel()
         insightsTask = nil
         insightsStatus = nil
         faceScanProgress = nil
         placesScanProgress = nil
+        faceOptimizationProgress = 0
+        faceOptimizationStage = nil
+        lastFaceOptimizationSummary = nil
         insightsGeneration += 1
         let gen = insightsGeneration
         await InsightsEngine.shared.prepareRescanPreservingNames()

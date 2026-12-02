@@ -39,12 +39,43 @@ struct FaceRecord: Codable, Sendable {
     }
 }
 
+struct PersonDataLimits: Hashable, Codable, Sendable {
+    var maxReferenceAnchors: Int = 8
+    var maxPrototypes: Int = 24
+    var maxConfirmedAnchors: Int = 96
+    var maxSubModes: Int = 8
+    var diversityScore: Double = 0.5
+    var reason: String = "Balanced capacity"
+
+    static let `default` = PersonDataLimits()
+}
+
+struct FaceDataOptimizationSummary: Sendable, Equatable {
+    let beforeFaces: Int
+    let afterFaces: Int
+    let removedStaleFaces: Int
+    let deduplicatedFaces: Int
+    let compactedLegacyFields: Int
+    let prunedCalibrationRefs: Int
+    let anchorsRefinedPeople: Int
+    let beforeBytes: Int64
+    let afterBytes: Int64
+
+    var totalItemsCleaned: Int {
+        removedStaleFaces + deduplicatedFaces + compactedLegacyFields + prunedCalibrationRefs
+    }
+
+    var savedBytes: Int64 {
+        max(0, beforeBytes - afterBytes)
+    }
+}
+
 struct PersonCalibration: Codable, Hashable, Sendable {
     /// 0.0 (Strict) ... 0.5 (Balanced) ... 1.0 (Broad). Default 0.45.
     var sensitivity: Double = 0.45
     /// Allow side-profile / lower-quality faces to match automatically when close.
     var includeSideProfiles: Bool = true
-    /// User-selected best reference anchor face IDs (max 8).
+    /// User-selected best reference anchor face IDs (capacity scales dynamically per person).
     var referenceFaceIDs: [String] = []
     /// Faces explicitly confirmed by the user as belonging to this person.
     var confirmedFaceIDs: [String] = []
@@ -54,6 +85,13 @@ struct PersonCalibration: Codable, Hashable, Sendable {
     var skippedFaceIDs: [String] = []
     /// True once the user saves calibration or confirms/rejects faces via calibration.
     var isCalibrated: Bool = false
+    /// When true, automatic background refresh will not modify `referenceFaceIDs`.
+    var lockReferenceAnchors: Bool? = nil
+    /// When true (default), dynamically tightens or widens match threshold per person based on face data & lookalikes.
+    var dynamicThreshold: Bool? = nil
+
+    var anchorsLocked: Bool { lockReferenceAnchors ?? false }
+    var isDynamicThresholdEnabled: Bool { dynamicThreshold ?? true }
 
     /// Cosine distance threshold (1 - cosineSimilarity).
     /// SFace 128-D calibrated on real multi-pose libraries: Strict 0.43 (cos 0.57) ... Balanced 0.498 (cos 0.50) ... Broad 0.58 (cos 0.42).
@@ -128,6 +166,8 @@ struct Person: Identifiable, Hashable, Sendable {
     var doubts: [DoubtMatch] = []
     var calibration: PersonCalibration = PersonCalibration()
     var effectiveAcceptThreshold: Float? = nil
+    var thresholdAdjustment: Float = 0
+    var dataLimits: PersonDataLimits = .default
     var modelSummary: String? = nil
 
     var doubtCount: Int { doubts.count }
@@ -445,7 +485,10 @@ actor InsightsEngine {
         let singleConfirmDist: Float?
         let minNegDist: Float
         let robustNegDist: Float
+        let minCompetitorDist: Float
+        let posSpread: Float
         let confAnchorCount: Int
+        let dataLimits: PersonDataLimits
         let hasMetricWeights: Bool
         let signature: String
         let otherSeedHash: Int
@@ -653,6 +696,413 @@ actor InsightsEngine {
         preservePeopleForRescan()
         invalidateFaceCaches()
         save()
+    }
+
+    func faceDataSizeBytes() -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    /// Compacts stored face embeddings, prunes stale/duplicate records, normalizes merge & calibration tables,
+    /// and refines unlocked reference anchors to each person's dynamic capacity without discarding user decisions.
+    func optimizeFaceData(
+        existingItemIDs: Set<String>,
+        progress: (@Sendable (Double, String) async -> Void)? = nil
+    ) async -> FaceDataOptimizationSummary {
+        ensureLoaded()
+        let beforeBytes = faceDataSizeBytes()
+        let beforeFaces = data.faces.count
+
+        var removedStaleFaces = 0
+        var deduplicatedFaces = 0
+        var compactedLegacyFields = 0
+        var prunedCalibrationRefs = 0
+        var anchorsRefinedPeople = 0
+
+        await progress?(0.06, "Resolving merged people & calibrations…")
+        await Task.yield()
+
+        // 1. Flatten merge chains and consolidate names, calibrations, and hidden IDs onto resolved root IDs.
+        var normalizedMerges: [String: String] = [:]
+        for src in data.merges.keys {
+            let dst = resolveMerge(src)
+            if dst != src { normalizedMerges[src] = dst }
+        }
+
+        var mergedNames: [String: String] = [:]
+        for (pid, name) in data.names where resolveMerge(pid) == pid {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { mergedNames[pid] = trimmed }
+        }
+        for (pid, name) in data.names.sorted(by: { $0.key < $1.key }) {
+            let dst = resolveMerge(pid)
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, mergedNames[dst] == nil {
+                mergedNames[dst] = trimmed
+            }
+        }
+
+        var mergedCals: [String: PersonCalibration] = [:]
+        for (pid, cal) in data.calibrations where resolveMerge(pid) == pid {
+            mergedCals[pid] = cal
+        }
+        for (pid, srcCal) in data.calibrations.sorted(by: { $0.key < $1.key }) {
+            let dst = resolveMerge(pid)
+            guard dst != pid else { continue }
+            var dstCal = mergedCals[dst] ?? PersonCalibration()
+            for fid in srcCal.confirmedFaceIDs where !dstCal.confirmedFaceIDs.contains(fid) {
+                dstCal.confirmedFaceIDs.append(fid)
+            }
+            for fid in srcCal.referenceFaceIDs where !dstCal.referenceFaceIDs.contains(fid) {
+                dstCal.referenceFaceIDs.append(fid)
+            }
+            for fid in srcCal.rejectedFaceIDs where !dstCal.rejectedFaceIDs.contains(fid) {
+                dstCal.rejectedFaceIDs.append(fid)
+            }
+            for fid in srcCal.skippedFaceIDs where !dstCal.skippedFaceIDs.contains(fid) {
+                dstCal.skippedFaceIDs.append(fid)
+            }
+            dstCal.isCalibrated = dstCal.isCalibrated || srcCal.isCalibrated
+            mergedCals[dst] = dstCal
+        }
+
+        var normalizedHidden: [String] = []
+        var hiddenSeen = Set<String>()
+        for pid in data.hiddenPersonIDs ?? [] {
+            let resolved = resolveMerge(pid)
+            if hiddenSeen.insert(resolved).inserted {
+                normalizedHidden.append(resolved)
+            }
+        }
+
+        data.merges = normalizedMerges
+        data.names = mergedNames
+        data.calibrations = mergedCals
+        data.hiddenPersonIDs = normalizedHidden.isEmpty ? nil : normalizedHidden
+
+        var protectedFaceIDs = Set<String>()
+        protectedFaceIDs.formUnion(data.names.keys)
+        protectedFaceIDs.formUnion(data.calibrations.keys)
+        protectedFaceIDs.formUnion(data.hiddenPersonIDs ?? [])
+        for cal in data.calibrations.values {
+            protectedFaceIDs.formUnion(cal.referenceFaceIDs)
+            protectedFaceIDs.formUnion(cal.confirmedFaceIDs)
+            protectedFaceIDs.formUnion(cal.rejectedFaceIDs)
+        }
+
+        // 2. Deduplicate faces by ID, prune removed items & broken vectors, and strip unused legacy blobs.
+        await progress?(0.18, "Cleaning stored face embeddings…")
+        await Task.yield()
+        var byID: [String: FaceRecord] = [:]
+        byID.reserveCapacity(data.faces.count)
+        var orderedUniqueIDs: [String] = []
+        orderedUniqueIDs.reserveCapacity(data.faces.count)
+
+        for face in data.faces {
+            if let existing = byID[face.id] {
+                deduplicatedFaces += 1
+                let existingValid = (existing.featureVec?.count ?? 0) == 128
+                let newValid = (face.featureVec?.count ?? 0) == 128
+                if (!existingValid && newValid) || (existingValid == newValid && (face.quality ?? 0) > (existing.quality ?? 0)) {
+                    byID[face.id] = face
+                }
+            } else {
+                byID[face.id] = face
+                orderedUniqueIDs.append(face.id)
+            }
+        }
+
+        var cleanedFaces: [FaceRecord] = []
+        cleanedFaces.reserveCapacity(orderedUniqueIDs.count)
+        var brokenItemIDs = Set<String>()
+        var validItemIDsWithFaces = Set<String>()
+        let filterByLibrary = !existingItemIDs.isEmpty
+
+        for fid in orderedUniqueIDs {
+            guard var face = byID[fid] else { continue }
+            if filterByLibrary && !existingItemIDs.contains(face.itemID) {
+                removedStaleFaces += 1
+                continue
+            }
+            guard (face.featureVec?.count ?? 0) == 128 else {
+                removedStaleFaces += 1
+                brokenItemIDs.insert(face.itemID)
+                continue
+            }
+            if face.print != nil || face.landmarkVec != nil {
+                face.print = nil
+                face.landmarkVec = nil
+                compactedLegacyFields += 1
+            }
+            validItemIDsWithFaces.insert(face.itemID)
+            cleanedFaces.append(face)
+        }
+
+        for itemID in brokenItemIDs where !validItemIDsWithFaces.contains(itemID) {
+            data.scanned.removeValue(forKey: itemID)
+        }
+
+        if filterByLibrary {
+            for scannedID in Array(data.scanned.keys) where !existingItemIDs.contains(scannedID) {
+                data.scanned.removeValue(forKey: scannedID)
+            }
+            for idx in data.legacySeeds.indices.reversed() {
+                var seed = data.legacySeeds[idx]
+                if let aid = seed.anchorItemID, !existingItemIDs.contains(aid) {
+                    seed.anchorItemID = nil
+                }
+                if var conf = seed.confirmedAnchors {
+                    conf.removeAll { !existingItemIDs.contains($0.itemID) }
+                    seed.confirmedAnchors = conf.isEmpty ? nil : conf
+                }
+                if var refs = seed.referenceAnchors {
+                    refs.removeAll { !existingItemIDs.contains($0.itemID) }
+                    seed.referenceAnchors = refs.isEmpty ? nil : refs
+                }
+                if var rej = seed.rejectedAnchors {
+                    rej.removeAll { !existingItemIDs.contains($0.itemID) }
+                    seed.rejectedAnchors = rej.isEmpty ? nil : rej
+                }
+                if seed.anchorItemID == nil && seed.confirmedAnchors == nil && seed.referenceAnchors == nil && seed.rejectedAnchors == nil {
+                    data.legacySeeds.remove(at: idx)
+                } else {
+                    data.legacySeeds[idx] = seed
+                }
+            }
+        }
+
+        // Deduplicate near-identical video-frame detections on the same item without disturbing protected IDs.
+        await progress?(0.34, "Checking duplicate & video face detections…")
+        await Task.yield()
+        var indicesByItem: [String: [Int]] = [:]
+        for (idx, face) in cleanedFaces.enumerated() {
+            indicesByItem[face.itemID, default: []].append(idx)
+        }
+        var dropFaceIndices = Set<Int>()
+        for (_, indices) in indicesByItem where indices.count > 1 {
+            let hasVideoFrames = indices.contains { cleanedFaces[$0].frameTime != nil }
+            guard hasVideoFrames else { continue }
+            let sorted = indices.sorted { a, b in
+                let pa = protectedFaceIDs.contains(cleanedFaces[a].id)
+                let pb = protectedFaceIDs.contains(cleanedFaces[b].id)
+                if pa != pb { return pa }
+                let qa = cleanedFaces[a].quality ?? 0.4
+                let qb = cleanedFaces[b].quality ?? 0.4
+                if qa != qb { return qa > qb }
+                return cleanedFaces[a].id < cleanedFaces[b].id
+            }
+            var kept: [FaceRecord] = []
+            for idx in sorted {
+                let cand = cleanedFaces[idx]
+                if protectedFaceIDs.contains(cand.id) {
+                    kept.append(cand)
+                    continue
+                }
+                guard let cv = cand.featureVec else {
+                    kept.append(cand)
+                    continue
+                }
+                let isDup = kept.contains { k in
+                    guard let kv = k.featureVec else { return false }
+                    let timeClose: Bool = {
+                        switch (cand.frameTime, k.frameTime) {
+                        case (.some(let t1), .some(let t2)): return abs(t1 - t2) <= 0.35
+                        case (.none, .none): return true
+                        default: return false
+                        }
+                    }()
+                    guard timeClose || Self.rectScore(cand.paddedRect, k.paddedRect) > -0.35 else { return false }
+                    return Self.cosineDistance(cv, kv) <= 0.14
+                }
+                if isDup {
+                    dropFaceIndices.insert(idx)
+                    deduplicatedFaces += 1
+                } else {
+                    kept.append(cand)
+                }
+            }
+        }
+        if !dropFaceIndices.isEmpty {
+            cleanedFaces = cleanedFaces.enumerated().compactMap { dropFaceIndices.contains($0.offset) ? nil : $0.element }
+        }
+        data.faces = cleanedFaces
+
+        // 3. Prune stale, duplicate, or conflicting IDs in calibrations, names, merges, and hidden people.
+        await progress?(0.48, "Pruning stale calibration links…")
+        await Task.yield()
+        let validFaceIDs = Set(data.faces.map(\.id))
+
+        func dedupeValid(_ ids: [String], excluding: Set<String>) -> [String] {
+            var out: [String] = []
+            var seen = Set<String>()
+            for id in ids {
+                if !validFaceIDs.contains(id) || excluding.contains(id) || !seen.insert(id).inserted {
+                    prunedCalibrationRefs += 1
+                    continue
+                }
+                out.append(id)
+            }
+            return out
+        }
+
+        for pid in Array(data.calibrations.keys) {
+            guard var cal = data.calibrations[pid] else { continue }
+            cal.rejectedFaceIDs = dedupeValid(cal.rejectedFaceIDs, excluding: [])
+            let rejSet = Set(cal.rejectedFaceIDs)
+            cal.confirmedFaceIDs = dedupeValid(cal.confirmedFaceIDs, excluding: rejSet)
+            cal.referenceFaceIDs = dedupeValid(cal.referenceFaceIDs, excluding: rejSet)
+            for ref in cal.referenceFaceIDs where !cal.confirmedFaceIDs.contains(ref) {
+                cal.confirmedFaceIDs.append(ref)
+            }
+            let decided = rejSet.union(cal.confirmedFaceIDs)
+            cal.skippedFaceIDs = dedupeValid(cal.skippedFaceIDs, excluding: decided)
+
+            if !validFaceIDs.contains(pid)
+                && cal.confirmedFaceIDs.isEmpty
+                && cal.referenceFaceIDs.isEmpty
+                && cal.rejectedFaceIDs.isEmpty
+                && data.names[pid] == nil {
+                data.calibrations.removeValue(forKey: pid)
+                prunedCalibrationRefs += 1
+            } else {
+                data.calibrations[pid] = cal
+            }
+        }
+
+        for pid in Array(data.names.keys) {
+            let cal = data.calibrations[pid]
+            let hasFaces = validFaceIDs.contains(pid)
+                || !(cal?.confirmedFaceIDs.isEmpty ?? true)
+                || !(cal?.referenceFaceIDs.isEmpty ?? true)
+            if !hasFaces {
+                data.names.removeValue(forKey: pid)
+                prunedCalibrationRefs += 1
+            }
+        }
+
+        if var hidden = data.hiddenPersonIDs {
+            hidden.removeAll { pid in
+                !validFaceIDs.contains(pid) && data.names[pid] == nil && data.calibrations[pid] == nil
+            }
+            data.hiddenPersonIDs = hidden.isEmpty ? nil : hidden
+        }
+
+        for (src, dst) in data.merges {
+            if !validFaceIDs.contains(dst) && data.names[dst] == nil && data.calibrations[dst] == nil {
+                data.merges.removeValue(forKey: src)
+            }
+        }
+
+        // 4. Rebuild models & refine unlocked reference anchors up to each person's dynamic capacity.
+        let activeItemIDs = existingItemIDs.isEmpty ? Set(data.faces.map(\.itemID)) : existingItemIDs
+        invalidateFaceCaches()
+        if !activeItemIDs.isEmpty && !data.faces.isEmpty {
+            await progress?(0.64, "Rebuilding adaptive face models…")
+            await Task.yield()
+            let partitioned = peoplePartitioned(existingItemIDs: activeItemIDs)
+            let allPeople = partitioned.visible + partitioned.hidden
+            let facesByID = Dictionary(data.faces.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+
+            let totalPeople = max(1, allPeople.count)
+            let reportStep = max(1, totalPeople / 12)
+            for (personIdx, person) in allPeople.enumerated() {
+                if personIdx % reportStep == 0 || personIdx + 1 == allPeople.count {
+                    let frac = 0.68 + 0.22 * (Double(personIdx + 1) / Double(totalPeople))
+                    await progress?(frac, "Refining reference anchors (\(personIdx + 1)/\(totalPeople))…")
+                    await Task.yield()
+                }
+                guard data.names[person.id] != nil || data.calibrations[person.id] != nil,
+                      !person.calibration.anchorsLocked,
+                      person.members.count >= 2 else { continue }
+
+                var cal = data.calibrations[person.id] ?? person.calibration
+                let rejected = Set(cal.rejectedFaceIDs)
+                let cleanPool = person.members.compactMap { member -> FaceRecord? in
+                    guard !rejected.contains(member.faceID),
+                          let f = facesByID[member.faceID],
+                          f.featureVec != nil else { return nil }
+                    let q = f.quality ?? 0.4
+                    let yaw = abs(f.yaw ?? 0)
+                    let minPx = f.minFacePixels ?? 40
+                    guard q >= 0.16 && yaw < 0.85 && minPx >= 28 else { return nil }
+                    return member.isConfirmed || member.distance <= 0.44 ? f : nil
+                }
+                let fallbackPool = person.members.compactMap { member -> FaceRecord? in
+                    guard !rejected.contains(member.faceID),
+                          let f = facesByID[member.faceID],
+                          f.featureVec != nil else { return nil }
+                    return f
+                }
+                let pool = cleanPool.count >= 4 ? cleanPool : fallbackPool
+                guard pool.count >= 2 else { continue }
+
+                let limit = person.dataLimits.maxReferenceAnchors
+                let poolIDs = Set(pool.map(\.id))
+
+                // Keep existing crisp non-redundant manual reference stars, dropping blurry or near-duplicate ones.
+                let sortedExistingRefs = cal.referenceFaceIDs
+                    .compactMap { facesByID[$0] }
+                    .filter { poolIDs.contains($0.id) && ($0.quality ?? 0.4) >= 0.16 }
+                    .sorted { ($0.quality ?? 0) > ($1.quality ?? 0) }
+                var keptGoodRefs: [FaceRecord] = []
+                for ref in sortedExistingRefs {
+                    guard keptGoodRefs.count < limit, let rv = ref.featureVec else { continue }
+                    let redundant = keptGoodRefs.contains { existing in
+                        guard let ev = existing.featureVec else { return false }
+                        return Self.cosineDistance(rv, ev) < 0.16
+                    }
+                    if !redundant {
+                        keptGoodRefs.append(ref)
+                    }
+                }
+                let keptGoodIDs = Set(keptGoodRefs.map(\.id))
+                let targetRefCount = min(limit, pool.count)
+
+                let needsRefinement = keptGoodRefs.count < cal.referenceFaceIDs.count
+                    || cal.referenceFaceIDs.count != targetRefCount
+                guard needsRefinement else { continue }
+
+                let picked = Self.selectDiversePrototypes(
+                    from: pool,
+                    refSet: keptGoodIDs,
+                    confirmedSet: Set(cal.confirmedFaceIDs),
+                    limit: limit
+                )
+                let newRefIDs = picked.map(\.id)
+                if !newRefIDs.isEmpty && newRefIDs != cal.referenceFaceIDs {
+                    cal.referenceFaceIDs = newRefIDs
+                    for fid in newRefIDs where !cal.confirmedFaceIDs.contains(fid) {
+                        cal.confirmedFaceIDs.append(fid)
+                    }
+                    cal.isCalibrated = true
+                    data.calibrations[person.id] = cal
+                    anchorsRefinedPeople += 1
+                }
+            }
+
+            if anchorsRefinedPeople > 0 {
+                await progress?(0.92, "Updating dynamic thresholds & people…")
+                await Task.yield()
+                invalidateFaceCaches()
+                _ = peoplePartitioned(existingItemIDs: activeItemIDs)
+            }
+        }
+
+        await progress?(0.96, "Saving optimised face database…")
+        await Task.yield()
+        save()
+        let afterBytes = faceDataSizeBytes()
+        await progress?(1.0, "Optimisation complete")
+        return FaceDataOptimizationSummary(
+            beforeFaces: beforeFaces,
+            afterFaces: data.faces.count,
+            removedStaleFaces: removedStaleFaces,
+            deduplicatedFaces: deduplicatedFaces,
+            compactedLegacyFields: compactedLegacyFields,
+            prunedCalibrationRefs: prunedCalibrationRefs,
+            anchorsRefinedPeople: anchorsRefinedPeople,
+            beforeBytes: beforeBytes,
+            afterBytes: afterBytes
+        )
     }
 
     func scanCounts(
@@ -1744,6 +2194,8 @@ actor InsightsEngine {
         var maxProtoSin: Float
         var effectiveAccept: Float
         var effectiveDoubtUpper: Float
+        var thresholdAdjustment: Float
+        var dataLimits: PersonDataLimits
         var summary: String?
     }
 
@@ -1932,8 +2384,9 @@ actor InsightsEngine {
         }
 
         hop1Candidates.sort { $0.dist < $1.dist }
+        let round1Cap = max(20, min(68, 28 + seedAnchors.count * 2 + rejectedFaces.count * 2))
         var round1: [FaceRecord] = []
-        round1.reserveCapacity(44)
+        round1.reserveCapacity(round1Cap)
         for cand in hop1Candidates {
             let fkey = frameKey(for: cand.face)
             if claimedFrames.contains(fkey) { continue }
@@ -1944,7 +2397,7 @@ actor InsightsEngine {
             round1.append(cand.face)
             pickedIDs.insert(cand.face.id)
             claimedFrames.insert(fkey)
-            if round1.count >= 44 { break }
+            if round1.count >= round1Cap { break }
         }
 
         // Hop 2: triangle-corroborated bridge expansion through verified Hop-1 anchors.
@@ -1988,8 +2441,9 @@ actor InsightsEngine {
         }
 
         hop2Candidates.sort { $0.dist < $1.dist }
+        let round2Cap = max(12, min(40, 18 + seedAnchors.count + rejectedFaces.count))
         var round2: [FaceRecord] = []
-        round2.reserveCapacity(24)
+        round2.reserveCapacity(round2Cap)
         for cand in hop2Candidates {
             let fkey = frameKey(for: cand.face)
             if claimedFrames.contains(fkey) { continue }
@@ -2000,10 +2454,125 @@ actor InsightsEngine {
             round2.append(cand.face)
             pickedIDs.insert(cand.face.id)
             claimedFrames.insert(fkey)
-            if round2.count >= 24 { break }
+            if round2.count >= round2Cap { break }
         }
 
         return round1 + round2
+    }
+
+    /// Computes dynamic per-person capacity limits (`maxReferenceAnchors`, `maxPrototypes`,
+    /// `maxConfirmedAnchors`, `maxSubModes`) so small consistent clusters stay lean while
+    /// high-volume, multi-angle, video-heavy, or lookalike-contested people automatically expand.
+    private static func computeDataLimits(
+        anchorFaces: [FaceRecord],
+        centroid: [Float],
+        confirmedCount: Int,
+        rejectedCount: Int,
+        competingCentroids: [[Float]] = []
+    ) -> PersonDataLimits {
+        let sampleCount = max(anchorFaces.count, confirmedCount)
+        var distances: [Float] = []
+        distances.reserveCapacity(anchorFaces.count)
+        var yawBuckets = Set<Int>()
+        var hasVideoFrames = false
+
+        for f in anchorFaces {
+            if f.frameTime != nil { hasVideoFrames = true }
+            if let yaw = f.yaw {
+                let mag = abs(yaw)
+                let sign = yaw >= 0 ? 1 : -1
+                if mag < 0.25 {
+                    yawBuckets.insert(0)
+                } else if mag < 0.60 {
+                    yawBuckets.insert(sign)
+                } else {
+                    yawBuckets.insert(sign * 2)
+                }
+            }
+            if let fv = f.featureVec, fv.count == centroid.count {
+                distances.append(cosineDistance(fv, centroid))
+            }
+        }
+        distances.sort()
+        let p85Spread: Float = distances.isEmpty ? 0.16 : distances[min(distances.count - 1, Int(Float(distances.count - 1) * 0.85))]
+        let closeCompetitors = competingCentroids.filter {
+            $0.count == centroid.count && cosineDistance($0, centroid) < 0.56
+        }.count
+
+        var demand: Float = 0
+        if sampleCount <= 8 {
+            demand -= 0.35
+        } else if sampleCount <= 22 {
+            demand -= 0.14
+        } else if sampleCount >= 320 {
+            demand += 0.58
+        } else if sampleCount >= 160 {
+            demand += 0.40
+        } else if sampleCount >= 75 {
+            demand += 0.22
+        }
+
+        if p85Spread < 0.155 && sampleCount < 25 {
+            demand -= 0.15
+        } else if p85Spread >= 0.30 {
+            demand += 0.30
+        } else if p85Spread >= 0.23 {
+            demand += 0.18
+        }
+
+        if yawBuckets.count >= 3 { demand += 0.12 }
+        if hasVideoFrames { demand += 0.08 }
+
+        let boundaryPressure = min(0.32, Float(rejectedCount) * 0.03 + Float(closeCompetitors) * 0.08)
+        demand += boundaryPressure
+
+        let maxRef: Int
+        if demand <= -0.30 {
+            maxRef = 4
+        } else if demand <= -0.10 {
+            maxRef = 6
+        } else if demand < 0.18 {
+            maxRef = 8
+        } else if demand < 0.42 {
+            maxRef = 10
+        } else if demand < 0.68 {
+            maxRef = 12
+        } else if demand < 0.90 {
+            maxRef = 14
+        } else {
+            maxRef = 16
+        }
+
+        let maxProtos = max(8, min(48, Int((24.0 + demand * 22.0).rounded())))
+        let maxConfirmed = max(24, min(192, Int((96.0 + demand * 88.0).rounded())))
+        let maxModes = max(3, min(14, Int((8.0 + demand * 5.5).rounded())))
+        let diversityScore = min(1.0, max(0.0, Double((demand + 0.50) / 1.50)))
+
+        let reason: String
+        if maxRef > 8 {
+            if boundaryPressure >= 0.12 && p85Spread >= 0.23 {
+                reason = "Expanded for pose diversity & lookalikes"
+            } else if boundaryPressure >= 0.12 {
+                reason = "Expanded for lookalike disambiguation"
+            } else if sampleCount >= 160 {
+                reason = "Expanded for large multi-pose library"
+            } else {
+                reason = "Expanded for pose & lighting spread"
+            }
+        } else if maxRef < 8 {
+            reason = "Compact for small consistent set"
+        } else {
+            reason = "Balanced capacity"
+        }
+
+        return PersonDataLimits(
+            maxReferenceAnchors: maxRef,
+            maxPrototypes: maxProtos,
+            maxConfirmedAnchors: maxConfirmed,
+            maxSubModes: maxModes,
+            diversityScore: diversityScore,
+            reason: reason
+        )
     }
 
     private static func buildBaseModel(
@@ -2044,24 +2613,31 @@ actor InsightsEngine {
         ) else { return nil }
 
         let centF = trained.centroid
+        let dataLimits = Self.computeDataLimits(
+            anchorFaces: anchorFaces,
+            centroid: centF,
+            confirmedCount: confirmedSet.count,
+            rejectedCount: rejectedFaces.count,
+            competingCentroids: otherCentroids
+        )
         let prototypes = Self.selectDiversePrototypes(
             from: anchorFaces,
             refSet: refSet,
             confirmedSet: confirmedSet,
-            limit: 24
+            limit: dataLimits.maxPrototypes
         )
         let confirmedAnchors = Self.buildConfirmedAnchors(
             from: seedAnchors,
             confirmedIDsInOrder: spec.cal.confirmedFaceIDs,
             refSet: refSet,
             confirmedSet: confirmedSet,
-            limit: 96
+            limit: dataLimits.maxConfirmedAnchors
         )
         let subCentroids = Self.buildSubCentroids(
             from: anchorFaces,
             refSet: refSet,
             confirmedSet: confirmedSet,
-            maxModes: 8
+            maxModes: dataLimits.maxSubModes
         )
         let (minProtoDot, maxProtoSin) = Self.protoAngleBounds(
             centroid: centF,
@@ -2069,6 +2645,22 @@ actor InsightsEngine {
             confirmedAnchors: confirmedAnchors,
             subCentroids: subCentroids
         )
+
+        var minCompetitorDist = Float.greatestFiniteMagnitude
+        for oc in otherCentroids where oc.count == centF.count {
+            let d = cosineDistance(centF, oc)
+            if d < minCompetitorDist { minCompetitorDist = d }
+        }
+
+        var spreadSum: Float = 0
+        var spreadCount = 0
+        let spreadSource = anchorFaces.filter { confirmedSet.contains($0.id) }
+        for f in (spreadSource.isEmpty ? anchorFaces : spreadSource) {
+            guard let fv = f.featureVec, fv.count == centF.count else { continue }
+            spreadSum += cosineDistance(fv, centF)
+            spreadCount += 1
+        }
+        let posSpread: Float = spreadCount > 0 ? (spreadSum / Float(spreadCount)) : 0.16
 
         var negDists: [Float] = []
         if !rejectedFaces.isEmpty {
@@ -2176,7 +2768,10 @@ actor InsightsEngine {
             singleConfirmDist: singleConfirmDist,
             minNegDist: minNegDist,
             robustNegDist: robustNegDist,
+            minCompetitorDist: minCompetitorDist,
+            posSpread: posSpread,
             confAnchorCount: confAnchorFaces.count,
+            dataLimits: dataLimits,
             hasMetricWeights: space.metricWeights != nil,
             signature: specSignature(for: spec, hasRootFallback: facesByID[pid] != nil),
             otherSeedHash: otherSeedHash
@@ -2189,26 +2784,48 @@ actor InsightsEngine {
         let posP88 = base.posP88 ?? base.singleConfirmDist ?? baseAccept
         let calibEvents = base.confAnchorCount + base.rejectedFaces.count
 
-        if calibEvents >= 1 {
-            let calibStrength = min(1.0, 0.25 + 0.20 * Float(calibEvents))
-            let observedPos = base.posP88 ?? base.singleConfirmDist
-            if let observedPos, observedPos > baseAccept - 0.015, base.robustNegDist > observedPos + 0.030 {
-                let expandedTarget = min(baseAccept + 0.068, observedPos + 0.024)
-                effectiveAccept = baseAccept * (1.0 - calibStrength) + expandedTarget * calibStrength
-            } else if base.confAnchorCount >= 2 && baseAccept >= 0.48 && base.robustNegDist > baseAccept + 0.040 {
-                let maxBonus: Float = base.rejectedFaces.isEmpty ? 0.018 : 0.012
-                let gentleBonus = min(baseAccept + 0.068, baseAccept + maxBonus * calibStrength)
+        if cal.isDynamicThresholdEnabled {
+            let safeNegMargin = base.robustNegDist
+            let safeCompMargin = base.minCompetitorDist
+            let safetyCeiling = min(safeNegMargin - 0.020, safeCompMargin - 0.032)
+
+            if calibEvents >= 1 {
+                let calibStrength = min(1.0, 0.25 + 0.20 * Float(calibEvents))
+                let observedPos = base.posP88 ?? base.singleConfirmDist
+                if let observedPos, observedPos > baseAccept - 0.015, safetyCeiling > observedPos + 0.015 {
+                    let maxBoost: Float = base.dataLimits.diversityScore >= 0.58 ? 0.082 : 0.068
+                    let expandedTarget = min(0.62, min(baseAccept + maxBoost, observedPos + 0.026))
+                    effectiveAccept = baseAccept * (1.0 - calibStrength) + expandedTarget * calibStrength
+                } else if base.confAnchorCount >= 2 && baseAccept >= 0.47 && safetyCeiling > baseAccept + 0.020 {
+                    let maxBonus: Float = base.rejectedFaces.isEmpty ? (base.dataLimits.diversityScore >= 0.6 ? 0.026 : 0.018) : 0.012
+                    let gentleBonus = min(0.62, min(baseAccept + 0.082, baseAccept + maxBonus * calibStrength))
+                    effectiveAccept = max(effectiveAccept, gentleBonus)
+                }
+            } else if base.dataLimits.diversityScore >= 0.62 && safetyCeiling > baseAccept + 0.030 {
+                // Diverse multi-pose/video cluster with clear headroom gets a gentle expansion.
+                let gentleBonus = min(0.60, baseAccept + Float(base.dataLimits.diversityScore - 0.55) * 0.045)
                 effectiveAccept = max(effectiveAccept, gentleBonus)
             }
-        }
 
-        // Local lookalike pockets around individual rejections are guarded by applyNegativeRepulsion;
-        // use robustNegDist for the global gate and cap global tightening at -0.025 below baseAccept.
-        if base.robustNegDist < effectiveAccept + 0.045 {
-            let safeCeiling = max(0.36, base.robustNegDist - 0.018)
-            let maxDropFloor = max(0.36, baseAccept - 0.025)
-            let floorBound = max(maxDropFloor, min(posP88 + 0.005, max(0.36, baseAccept - 0.05)))
-            effectiveAccept = max(min(effectiveAccept, safeCeiling), floorBound)
+            // Dynamic tightening when lookalikes, rejections, competing people, or tight uniform clusters require caution.
+            if base.robustNegDist < effectiveAccept + 0.055 {
+                let maxDrop: Float = base.rejectedFaces.count >= 3 ? 0.055 : 0.038
+                let safeCeiling = max(0.35, base.robustNegDist - 0.018)
+                let maxDropFloor = max(0.35, baseAccept - maxDrop)
+                let floorBound = max(maxDropFloor, min(posP88 + 0.005, max(0.35, baseAccept - 0.055)))
+                effectiveAccept = max(min(effectiveAccept, safeCeiling), floorBound)
+            }
+
+            if base.minCompetitorDist < 0.56 {
+                let compCeiling = max(0.36, base.minCompetitorDist - 0.042)
+                let maxCompDrop = max(0.36, baseAccept - 0.032)
+                let floorBound = max(maxCompDrop, min(posP88 + 0.004, baseAccept - 0.01))
+                effectiveAccept = max(min(effectiveAccept, compCeiling), floorBound)
+            }
+
+            if base.dataLimits.maxReferenceAnchors <= 6 && base.posSpread < 0.145 && calibEvents == 0 {
+                effectiveAccept = max(0.38, effectiveAccept - 0.015)
+            }
         }
 
         let effectiveDoubtUpper: Float
@@ -2225,15 +2842,22 @@ actor InsightsEngine {
             seenPosIDs.insert(p.id)
         }
 
+        let thresholdAdjustment = effectiveAccept - baseAccept
         var summaryParts: [String] = []
         if base.confAnchorCount > 0 { summaryParts.append("\(base.confAnchorCount) confirmed") }
         if !base.rejectedFaces.isEmpty { summaryParts.append("\(base.rejectedFaces.count) rejected") }
-        summaryParts.append("\(base.anchors.count) prototypes")
+        summaryParts.append("\(base.anchors.count)/\(base.dataLimits.maxPrototypes) prototypes")
         if base.subCentroids.count > 1 { summaryParts.append("\(base.subCentroids.count) modes") }
         if base.hasMetricWeights { summaryParts.append("metric adapted") }
         let boundaryPct = Int(((1.0 - effectiveAccept) * 100).rounded())
-        summaryParts.append("match gate \(boundaryPct)%")
-        let summary = cal.isCalibrated ? summaryParts.joined(separator: " • ") : nil
+        let adjPct = Int(((-thresholdAdjustment) * 100).rounded())
+        if cal.isDynamicThresholdEnabled && abs(adjPct) >= 1 {
+            let sign = adjPct > 0 ? "+\(adjPct)% stricter" : "\(abs(adjPct))% broader"
+            summaryParts.append("gate \(boundaryPct)% (\(sign))")
+        } else {
+            summaryParts.append("match gate \(boundaryPct)%")
+        }
+        let summary = (cal.isCalibrated || cal.isDynamicThresholdEnabled) ? summaryParts.joined(separator: " • ") : nil
 
         return KnownModel(
             id: base.id,
@@ -2252,6 +2876,8 @@ actor InsightsEngine {
             maxProtoSin: base.maxProtoSin,
             effectiveAccept: effectiveAccept,
             effectiveDoubtUpper: effectiveDoubtUpper,
+            thresholdAdjustment: thresholdAdjustment,
+            dataLimits: base.dataLimits,
             summary: summary
         )
     }
@@ -2564,6 +3190,8 @@ actor InsightsEngine {
             doubts: doubts,
             calibration: model.cal,
             effectiveAcceptThreshold: model.effectiveAccept,
+            thresholdAdjustment: model.thresholdAdjustment,
+            dataLimits: model.dataLimits,
             modelSummary: model.summary
         )
     }
@@ -2780,7 +3408,8 @@ actor InsightsEngine {
         let bridgeAnchors = Self.buildBridgeAnchors(
             confirmedAnchors: targetModel.confirmedAnchors,
             cleanMembers: targetMembers,
-            acceptT: acceptT
+            acceptT: acceptT,
+            limit: targetModel.dataLimits.maxConfirmedAnchors
         )
         for cand in deferredCandidates {
             let fkey = Self.frameKey(for: cand.face)
@@ -2996,7 +3625,8 @@ actor InsightsEngine {
             bridgeAnchorsByPerson[model.id] = Self.buildBridgeAnchors(
                 confirmedAnchors: model.confirmedAnchors,
                 cleanMembers: knownMembers[model.id] ?? [],
-                acceptT: model.effectiveAccept
+                acceptT: model.effectiveAccept,
+                limit: model.dataLimits.maxConfirmedAnchors
             )
         }
 
@@ -3315,6 +3945,14 @@ actor InsightsEngine {
             }
         }
 
+        if Self.isGlobalAutoRefreshAnchorsEnabled {
+            autoRefreshAnchorsIfNeeded(
+                from: knownMembers,
+                models: &knownModels,
+                facesByID: facesByID
+            )
+        }
+
         // Build final Person list.
         var result: [Person] = []
         result.reserveCapacity(knownModels.count)
@@ -3391,6 +4029,13 @@ actor InsightsEngine {
             }.sorted { $0.distance < $1.distance }
             let doubts = Self.deduplicateDoubts(filteredClusterDoubts, facesByID: facesByID)
 
+            let clusterCal = data.calibrations[cid] ?? PersonCalibration()
+            let clusterLimits = Self.computeDataLimits(
+                anchorFaces: c.members.map(\.face),
+                centroid: c.centroidF,
+                confirmedCount: clusterCal.confirmedFaceIDs.count,
+                rejectedCount: clusterCal.rejectedFaceIDs.count
+            )
             let person = Person(
                 id: cid,
                 name: data.names[cid],
@@ -3400,7 +4045,8 @@ actor InsightsEngine {
                 repFrameTime: rep.frameTime,
                 members: memberModels,
                 doubts: doubts,
-                calibration: data.calibrations[cid] ?? PersonCalibration()
+                calibration: clusterCal,
+                dataLimits: clusterLimits
             )
             let isClusterHidden = hidden.contains(cid) || c.members.contains { hidden.contains(resolveMerge($0.face.id)) }
             if isClusterHidden {
@@ -3478,11 +4124,12 @@ actor InsightsEngine {
             }
         }
 
+        let mergeAnchorCap = max(8, dynamicReferenceAnchorLimit(for: dst))
         if let srcCal = data.calibrations[src] {
             for fid in srcCal.confirmedFaceIDs where !dstCal.rejectedFaceIDs.contains(fid) && !dstCal.confirmedFaceIDs.contains(fid) {
                 dstCal.confirmedFaceIDs.append(fid)
             }
-            for fid in srcCal.referenceFaceIDs where !dstCal.rejectedFaceIDs.contains(fid) && !dstCal.referenceFaceIDs.contains(fid) && dstCal.referenceFaceIDs.count < 8 {
+            for fid in srcCal.referenceFaceIDs where !dstCal.rejectedFaceIDs.contains(fid) && !dstCal.referenceFaceIDs.contains(fid) && dstCal.referenceFaceIDs.count < mergeAnchorCap {
                 dstCal.referenceFaceIDs.append(fid)
             }
             for fid in srcCal.rejectedFaceIDs where !dstCal.rejectedFaceIDs.contains(fid) {
@@ -3560,6 +4207,178 @@ actor InsightsEngine {
         scheduleSave()
     }
 
+    private static var isGlobalAutoRefreshAnchorsEnabled: Bool {
+        if let val = UserDefaults.standard.object(forKey: "autoRefreshReferenceAnchors") as? Bool {
+            return val
+        }
+        return true
+    }
+
+    private func dynamicReferenceAnchorLimit(for personID: String, existingItemIDs: Set<String>? = nil) -> Int {
+        let pid = resolveMerge(personID)
+        if let cached = knownModelsCache?.baseModelsByID[pid] {
+            return cached.dataLimits.maxReferenceAnchors
+        }
+        let cal = data.calibrations[pid] ?? PersonCalibration()
+        let seedIDs = Set(cal.confirmedFaceIDs).union(cal.referenceFaceIDs).union([pid])
+        let faces = data.faces.filter {
+            seedIDs.contains($0.id) && (existingItemIDs == nil || existingItemIDs!.contains($0.itemID))
+        }
+        guard let cent = Self.weightedCentroid(faces: faces, weights: faces.map { _ in Float(1.0) }) else {
+            return PersonDataLimits.default.maxReferenceAnchors
+        }
+        return Self.computeDataLimits(
+            anchorFaces: faces,
+            centroid: cent,
+            confirmedCount: cal.confirmedFaceIDs.count,
+            rejectedCount: cal.rejectedFaceIDs.count
+        ).maxReferenceAnchors
+    }
+
+    /// Promotes a high-quality face into `cal.referenceFaceIDs` up to the person's dynamic capacity.
+    /// When `allowSmartUpgradeAtCapacity` is true and capacity is full, it only replaces
+    /// the weaker half of the most redundant existing anchor pair if the new face covers a distinct look.
+    @discardableResult
+    private static func tryPromoteDiverseReferenceAnchor(
+        face: FaceRecord,
+        into cal: inout PersonCalibration,
+        facesByID: [String: FaceRecord],
+        maxReferenceAnchors: Int = 8,
+        allowSmartUpgradeAtCapacity: Bool
+    ) -> Bool {
+        let cap = max(4, min(16, maxReferenceAnchors))
+        guard !cal.rejectedFaceIDs.contains(face.id),
+              !cal.referenceFaceIDs.contains(face.id),
+              let fv = face.featureVec,
+              (face.quality ?? 0.4) >= 0.16,
+              abs(face.yaw ?? 0) < 1.0,
+              (face.minFacePixels ?? 40) >= 28 else {
+            return false
+        }
+
+        if cal.referenceFaceIDs.count < min(4, cap) {
+            cal.referenceFaceIDs.append(face.id)
+            return true
+        }
+
+        let existingRecords: [(idx: Int, face: FaceRecord, fv: [Float])] = cal.referenceFaceIDs.enumerated().compactMap { i, fid in
+            guard let f = facesByID[fid], let v = f.featureVec else { return nil }
+            return (i, f, v)
+        }
+
+        // Replace any stale/missing face ID slot first.
+        if let missingIdx = cal.referenceFaceIDs.firstIndex(where: { facesByID[$0]?.featureVec == nil }) {
+            cal.referenceFaceIDs[missingIdx] = face.id
+            return true
+        }
+
+        let minDist = existingRecords.map { cosineDistance(fv, $0.fv) }.min() ?? 1.0
+        if cal.referenceFaceIDs.count < cap {
+            if minDist >= 0.20 {
+                cal.referenceFaceIDs.append(face.id)
+                return true
+            }
+            return false
+        }
+
+        guard allowSmartUpgradeAtCapacity,
+              !cal.anchorsLocked,
+              (face.quality ?? 0.4) >= 0.22,
+              abs(face.yaw ?? 0) < 0.85,
+              minDist >= 0.25,
+              existingRecords.count >= 2 else {
+            return false
+        }
+
+        // Find the closest redundant pair among existing anchors; only swap if they overlap heavily (< 0.16).
+        var bestPairDist: Float = Float.greatestFiniteMagnitude
+        var replaceIdx: Int?
+        for i in 0..<existingRecords.count {
+            for j in (i + 1)..<existingRecords.count {
+                let d = cosineDistance(existingRecords[i].fv, existingRecords[j].fv)
+                if d < bestPairDist {
+                    bestPairDist = d
+                    let qi = existingRecords[i].face.quality ?? 0.35
+                    let qj = existingRecords[j].face.quality ?? 0.35
+                    replaceIdx = qi <= qj ? existingRecords[i].idx : existingRecords[j].idx
+                }
+            }
+        }
+
+        if bestPairDist < 0.16, let idx = replaceIdx {
+            cal.referenceFaceIDs[idx] = face.id
+            return true
+        }
+        return false
+    }
+
+    private func autoRefreshAnchorsIfNeeded(
+        from matchedMembersByPerson: [String: [(face: FaceRecord, dist: Float)]],
+        models: inout [KnownModel],
+        facesByID: [String: FaceRecord]
+    ) {
+        var didChangeAny = false
+        for i in models.indices {
+            let model = models[i]
+            guard model.cal.isCalibrated,
+                  !model.cal.anchorsLocked,
+                  !model.anchors.isEmpty,
+                  let members = matchedMembersByPerson[model.id],
+                  !members.isEmpty else { continue }
+
+            let strictCutoff = min(model.effectiveAccept - 0.08, 0.40)
+            let candidates = members
+                .filter { entry in
+                    let f = entry.face
+                    let q = f.quality ?? 0.4
+                    let yaw = abs(f.yaw ?? 0)
+                    let minPx = f.minFacePixels ?? 40
+                    guard entry.dist <= strictCutoff,
+                          q >= 0.28,
+                          yaw < 0.70,
+                          minPx >= 36,
+                          !model.refSet.contains(f.id),
+                          !model.rejectedSet.contains(f.id) else { return false }
+                    if !model.rejectedFaces.isEmpty {
+                        let minRej = Self.minRejectedDistance(to: f, rejectedFaces: model.rejectedFaces)
+                        if minRej < 0.48 { return false }
+                    }
+                    return true
+                }
+                .sorted { a, b in
+                    let da = Self.nearestPrototypeDistance(to: a.face, in: model.anchors, confirmedAnchors: model.confirmedAnchors)
+                    let db = Self.nearestPrototypeDistance(to: b.face, in: model.anchors, confirmedAnchors: model.confirmedAnchors)
+                    let sa = da + (a.face.quality ?? 0.4) * 0.25
+                    let sb = db + (b.face.quality ?? 0.4) * 0.25
+                    return sa > sb
+                }
+
+            guard let best = candidates.first else { continue }
+            var cal = data.calibrations[model.id] ?? model.cal
+            if Self.tryPromoteDiverseReferenceAnchor(
+                face: best.face,
+                into: &cal,
+                facesByID: facesByID,
+                maxReferenceAnchors: model.dataLimits.maxReferenceAnchors,
+                allowSmartUpgradeAtCapacity: true
+            ) {
+                if !cal.confirmedFaceIDs.contains(best.face.id) {
+                    cal.confirmedFaceIDs.append(best.face.id)
+                }
+                data.calibrations[model.id] = cal
+                models[i].cal = cal
+                models[i].refSet = Set(cal.referenceFaceIDs)
+                models[i].confirmedSet = Set(cal.confirmedFaceIDs)
+                didChangeAny = true
+            }
+        }
+        if didChangeAny {
+            calibrationPreviewCache = nil
+            modelVersionCounter &+= 1
+            scheduleSave()
+        }
+    }
+
     func confirmFace(_ faceID: String, for personID: String) {
         ensureLoaded()
         let pid = resolveMerge(personID)
@@ -3570,21 +4389,19 @@ actor InsightsEngine {
             cal.confirmedFaceIDs.append(faceID)
         }
         if !cal.referenceFaceIDs.contains(faceID),
-           let face = data.faces.first(where: { $0.id == faceID }),
-           (face.quality ?? 0.4) >= 0.12, abs(face.yaw ?? 0) < 1.1 {
-            if cal.referenceFaceIDs.count < 4 {
-                cal.referenceFaceIDs.append(faceID)
-            } else if cal.referenceFaceIDs.count < 8, let fv = face.featureVec {
-                let refSet = Set(cal.referenceFaceIDs)
-                let minDist = data.faces
-                    .filter { refSet.contains($0.id) }
-                    .compactMap(\.featureVec)
-                    .map { Self.cosineDistance(fv, $0) }
-                    .min() ?? 1.0
-                if minDist >= 0.20 {
-                    cal.referenceFaceIDs.append(faceID)
-                }
+           let face = data.faces.first(where: { $0.id == faceID }) {
+            let refIDSet = Set(cal.referenceFaceIDs)
+            var refFacesByID: [String: FaceRecord] = [:]
+            for f in data.faces where refIDSet.contains(f.id) {
+                refFacesByID[f.id] = f
             }
+            _ = Self.tryPromoteDiverseReferenceAnchor(
+                face: face,
+                into: &cal,
+                facesByID: refFacesByID,
+                maxReferenceAnchors: dynamicReferenceAnchorLimit(for: pid),
+                allowSmartUpgradeAtCapacity: Self.isGlobalAutoRefreshAnchorsEnabled
+            )
         }
         for otherID in data.calibrations.keys where otherID != pid {
             data.calibrations[otherID]?.confirmedFaceIDs.removeAll { $0 == faceID }
@@ -3633,6 +4450,7 @@ actor InsightsEngine {
     func toggleReferenceFace(_ faceID: String, for personID: String) {
         ensureLoaded()
         let pid = resolveMerge(personID)
+        let maxRefs = dynamicReferenceAnchorLimit(for: pid)
         var cal = data.calibrations[pid] ?? PersonCalibration()
         if let idx = cal.referenceFaceIDs.firstIndex(of: faceID) {
             cal.referenceFaceIDs.remove(at: idx)
@@ -3641,7 +4459,7 @@ actor InsightsEngine {
             if !cal.confirmedFaceIDs.contains(faceID) {
                 cal.confirmedFaceIDs.append(faceID)
             }
-            if cal.referenceFaceIDs.count >= 8 {
+            while cal.referenceFaceIDs.count >= maxRefs {
                 cal.referenceFaceIDs.removeFirst()
             }
             cal.referenceFaceIDs.append(faceID)
@@ -3655,12 +4473,13 @@ actor InsightsEngine {
     func addReferenceFace(_ faceID: String, to personID: String) {
         ensureLoaded()
         let pid = resolveMerge(personID)
+        let maxRefs = dynamicReferenceAnchorLimit(for: pid)
         var cal = data.calibrations[pid] ?? PersonCalibration()
         cal.rejectedFaceIDs.removeAll { $0 == faceID }
         cal.skippedFaceIDs.removeAll { $0 == faceID }
         if !cal.confirmedFaceIDs.contains(faceID) { cal.confirmedFaceIDs.append(faceID) }
         if !cal.referenceFaceIDs.contains(faceID) {
-            if cal.referenceFaceIDs.count >= 8 { cal.referenceFaceIDs.removeFirst() }
+            while cal.referenceFaceIDs.count >= maxRefs { cal.referenceFaceIDs.removeFirst() }
             cal.referenceFaceIDs.append(faceID)
         }
         for otherID in data.calibrations.keys where otherID != pid {
@@ -3693,6 +4512,8 @@ actor InsightsEngine {
         for personID: String,
         sensitivity: Double,
         includeSideProfiles: Bool,
+        lockReferenceAnchors: Bool? = nil,
+        dynamicThreshold: Bool? = nil,
         markCalibrated: Bool = true
     ) {
         ensureLoaded()
@@ -3700,11 +4521,100 @@ actor InsightsEngine {
         var cal = data.calibrations[pid] ?? PersonCalibration()
         cal.sensitivity = min(max(sensitivity, 0), 1)
         cal.includeSideProfiles = includeSideProfiles
+        if let lockReferenceAnchors {
+            cal.lockReferenceAnchors = lockReferenceAnchors ? true : nil
+        }
+        if let dynamicThreshold {
+            cal.dynamicThreshold = dynamicThreshold ? nil : false
+        }
         if markCalibrated { cal.isCalibrated = true }
         data.calibrations[pid] = cal
         calibrationPreviewCache = nil
         modelVersionCounter &+= 1
         scheduleSave()
+    }
+
+    func setDynamicThreshold(_ enabled: Bool, for personID: String) {
+        ensureLoaded()
+        let pid = resolveMerge(personID)
+        var cal = data.calibrations[pid] ?? PersonCalibration()
+        cal.dynamicThreshold = enabled ? nil : false
+        cal.isCalibrated = true
+        data.calibrations[pid] = cal
+        calibrationPreviewCache = nil
+        modelVersionCounter &+= 1
+        scheduleSave()
+    }
+
+    func setAnchorsLocked(_ locked: Bool, for personID: String) {
+        ensureLoaded()
+        let pid = resolveMerge(personID)
+        var cal = data.calibrations[pid] ?? PersonCalibration()
+        cal.lockReferenceAnchors = locked ? true : nil
+        cal.isCalibrated = true
+        data.calibrations[pid] = cal
+        calibrationPreviewCache = nil
+        modelVersionCounter &+= 1
+        scheduleSave()
+    }
+
+    func autoPickReferenceAnchorsAndRecalibrate(
+        for personID: String,
+        existingItemIDs: Set<String>
+    ) -> Person? {
+        ensureLoaded()
+        let pid = resolveMerge(personID)
+        let currentPerson = recalibratePerson(pid, existingItemIDs: existingItemIDs)
+            ?? people(existingItemIDs: existingItemIDs).first(where: { $0.id == pid })
+        guard let currentPerson, !currentPerson.members.isEmpty else { return currentPerson }
+
+        var cal = data.calibrations[pid] ?? currentPerson.calibration
+        let rejected = Set(cal.rejectedFaceIDs)
+        let facesByID = Dictionary(
+            data.faces.filter { existingItemIDs.contains($0.itemID) }.map { ($0.id, $0) },
+            uniquingKeysWith: { a, _ in a }
+        )
+
+        let cleanPool = currentPerson.members.compactMap { member -> FaceRecord? in
+            guard !rejected.contains(member.faceID),
+                  let f = facesByID[member.faceID],
+                  f.featureVec != nil else { return nil }
+            let q = f.quality ?? 0.4
+            let yaw = abs(f.yaw ?? 0)
+            let minPx = f.minFacePixels ?? 40
+            guard q >= 0.16 && yaw < 0.85 && minPx >= 28 else { return nil }
+            return member.isConfirmed || member.distance <= 0.44 ? f : nil
+        }
+
+        let fallbackPool = currentPerson.members.compactMap { member -> FaceRecord? in
+            guard !rejected.contains(member.faceID),
+                  let f = facesByID[member.faceID],
+                  f.featureVec != nil else { return nil }
+            return f
+        }
+
+        let pool = cleanPool.count >= 4 ? cleanPool : fallbackPool
+        guard !pool.isEmpty else { return currentPerson }
+
+        let confirmedSet = Set(cal.confirmedFaceIDs)
+        let targetMaxRefs = currentPerson.dataLimits.maxReferenceAnchors
+        let picked = Self.selectDiversePrototypes(
+            from: pool,
+            refSet: [],
+            confirmedSet: confirmedSet,
+            limit: targetMaxRefs
+        )
+        guard !picked.isEmpty else { return currentPerson }
+
+        cal.referenceFaceIDs = picked.map(\.id)
+        for f in picked where !cal.confirmedFaceIDs.contains(f.id) {
+            cal.confirmedFaceIDs.append(f.id)
+        }
+        cal.isCalibrated = true
+        data.calibrations[pid] = cal
+        invalidateFaceCaches(keepModels: true)
+        scheduleSave()
+        return recalibratePerson(pid, existingItemIDs: existingItemIDs)
     }
 
     func resetCalibration(for personID: String) {
@@ -3876,8 +4786,9 @@ actor InsightsEngine {
         personID: String,
         sensitivity: Double,
         includeSideProfiles: Bool,
+        dynamicThreshold: Bool = true,
         existingItemIDs: Set<String>
-    ) -> (matchedCount: Int, doubtCount: Int) {
+    ) -> (matchedCount: Int, doubtCount: Int, effectiveAccept: Float, adjustment: Float) {
         ensureLoaded()
         let pid = resolveMerge(personID)
         let sig = "\(modelVersionCounter)|\(pid)"
@@ -3892,7 +4803,7 @@ actor InsightsEngine {
             cached = existing
         } else {
             guard let built = buildPreviewCache(pid: pid, existingItemIDs: existingItemIDs) else {
-                return (0, 0)
+                return (0, 0, 0.50, 0)
             }
             calibrationPreviewCache = built
             cached = built
@@ -3901,6 +4812,7 @@ actor InsightsEngine {
         var tempCal = data.calibrations[pid] ?? PersonCalibration()
         tempCal.sensitivity = min(max(sensitivity, 0), 1)
         tempCal.includeSideProfiles = includeSideProfiles
+        tempCal.dynamicThreshold = dynamicThreshold ? nil : false
         tempCal.isCalibrated = true
         let finalized = Self.finalizeKnownModel(base: cached.baseModel, cal: tempCal)
 
@@ -4005,7 +4917,7 @@ actor InsightsEngine {
             return a.distance < b.distance
         }
         let dedupedDoubts = Self.deduplicateDoubts(prioritized, facesByID: doubtFacesByID)
-        return (matchedItems.count, dedupedDoubts.count)
+        return (matchedItems.count, dedupedDoubts.count, finalized.effectiveAccept, finalized.thresholdAdjustment)
     }
 
     func confirmFaceAndRecalibrate(
@@ -4052,6 +4964,8 @@ actor InsightsEngine {
         for personID: String,
         sensitivity: Double,
         includeSideProfiles: Bool,
+        lockReferenceAnchors: Bool? = nil,
+        dynamicThreshold: Bool? = nil,
         markCalibrated: Bool = true,
         existingItemIDs: Set<String>
     ) -> Person? {
@@ -4059,8 +4973,28 @@ actor InsightsEngine {
             for: personID,
             sensitivity: sensitivity,
             includeSideProfiles: includeSideProfiles,
+            lockReferenceAnchors: lockReferenceAnchors,
+            dynamicThreshold: dynamicThreshold,
             markCalibrated: markCalibrated
         )
+        return recalibratePerson(personID, existingItemIDs: existingItemIDs)
+    }
+
+    func setDynamicThresholdAndRecalibrate(
+        _ enabled: Bool,
+        for personID: String,
+        existingItemIDs: Set<String>
+    ) -> Person? {
+        setDynamicThreshold(enabled, for: personID)
+        return recalibratePerson(personID, existingItemIDs: existingItemIDs)
+    }
+
+    func setAnchorsLockedAndRecalibrate(
+        _ locked: Bool,
+        for personID: String,
+        existingItemIDs: Set<String>
+    ) -> Person? {
+        setAnchorsLocked(locked, for: personID)
         return recalibratePerson(personID, existingItemIDs: existingItemIDs)
     }
 

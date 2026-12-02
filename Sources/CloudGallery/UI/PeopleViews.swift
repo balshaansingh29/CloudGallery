@@ -311,7 +311,7 @@ struct PersonHeaderBanner: View {
                         }
                     }
 
-                    Text("\(person.itemIDs.count) items • \(confirmedCount) confirmed • \(person.calibration.referenceFaceIDs.count)/8 reference anchors")
+                    Text("\(person.itemIDs.count) items • \(confirmedCount) confirmed • \(person.calibration.referenceFaceIDs.count)/\(person.dataLimits.maxReferenceAnchors) reference anchors")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -634,12 +634,15 @@ struct PersonCalibrationSheet: View {
         let calibration: PersonCalibration
     }
 
+    @AppStorage("autoRefreshReferenceAnchors") private var globalAutoRefreshAnchors = true
     @State private var tab: Tab = .doubts
     @State private var memberFilter: MemberFilter = .all
     @State private var nameDraft = ""
     @State private var sensitivity = 0.45
     @State private var includeSideProfiles = true
-    @State private var previewCounts: (matched: Int, doubt: Int)?
+    @State private var anchorsLocked = false
+    @State private var dynamicThreshold = true
+    @State private var previewCounts: (matched: Int, doubt: Int, effectiveAccept: Float, adjustment: Float)?
     @State private var isInlineFullPhoto = false
     @State private var inlineShowBox = true
     @State private var inlineZoomed = false
@@ -823,6 +826,8 @@ struct PersonCalibrationSheet: View {
         nameDraft = p.name ?? ""
         sensitivity = p.calibration.sensitivity
         includeSideProfiles = p.calibration.includeSideProfiles
+        anchorsLocked = p.calibration.anchorsLocked
+        dynamicThreshold = p.calibration.isDynamicThresholdEnabled
         if store.calibrationStartAtDoubts && !p.doubts.isEmpty {
             tab = .doubts
         } else if p.doubts.isEmpty {
@@ -864,6 +869,8 @@ struct PersonCalibrationSheet: View {
         store.optimisticallyRestorePerson(previous.person)
         sensitivity = previous.calibration.sensitivity
         includeSideProfiles = previous.calibration.includeSideProfiles
+        anchorsLocked = previous.calibration.anchorsLocked
+        dynamicThreshold = previous.calibration.isDynamicThresholdEnabled
         Task { await store.undoCalibrationStep(for: personID, snapshot: previous.calibration) }
     }
 
@@ -911,7 +918,7 @@ struct PersonCalibrationSheet: View {
                     Text("•").foregroundStyle(.tertiary)
                     Text("\(person.calibration.confirmedFaceIDs.count) confirmed")
                     Text("•").foregroundStyle(.tertiary)
-                    Text("\(person.calibration.referenceFaceIDs.count)/8 anchors")
+                    Text("\(person.calibration.referenceFaceIDs.count)/\(person.dataLimits.maxReferenceAnchors) anchors")
                     Text("•").foregroundStyle(.tertiary)
                     if person.doubtCount > 0 {
                         Text("\(person.doubtCount) to review")
@@ -962,7 +969,7 @@ struct PersonCalibrationSheet: View {
                 .references,
                 title: "Photos & Anchors",
                 symbol: "photo.stack.fill",
-                badge: "\(person.calibration.referenceFaceIDs.count)/8",
+                badge: "\(person.calibration.referenceFaceIDs.count)/\(person.dataLimits.maxReferenceAnchors)",
                 badgeColor: .secondary
             )
             tabPill(
@@ -1364,7 +1371,10 @@ struct PersonCalibrationSheet: View {
 
     private func referencesView(_ person: Person) -> some View {
         let visible = filteredMembers(person)
-        return VStack(alignment: .leading, spacing: 12) {
+        let refCount = person.calibration.referenceFaceIDs.count
+        let maxRefs = person.dataLimits.maxReferenceAnchors
+        let isLocked = person.calibration.anchorsLocked
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 HStack(spacing: 6) {
                     ForEach(MemberFilter.allCases) { f in
@@ -1394,6 +1404,31 @@ struct PersonCalibrationSheet: View {
                     .foregroundStyle(.secondary)
 
                 Button {
+                    pushUndo(person)
+                    Task { await store.autoPickReferenceAnchors(for: person.id) }
+                } label: {
+                    Label("Auto-Pick Best \(maxRefs)", systemImage: "sparkles")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(person.members.isEmpty)
+                .help("Automatically choose up to \(maxRefs) sharp, diverse poses as reference anchors (\(person.dataLimits.reason))")
+
+                Button {
+                    pushUndo(person)
+                    anchorsLocked = !isLocked
+                    Task { await store.setAnchorsLocked(!isLocked, for: person.id) }
+                } label: {
+                    Label(isLocked ? "Locked" : "Lock", systemImage: isLocked ? "lock.fill" : "lock.open")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(isLocked ? .orange : nil)
+                .help(isLocked
+                    ? "Reference anchors are locked — click to allow automatic updates"
+                    : "Lock reference anchors so automatic updates won't swap them")
+
+                Button {
                     withAnimation(.easeOut(duration: 0.16)) { showLibraryPicker = true }
                 } label: {
                     Label("Add Photo…", systemImage: "plus")
@@ -1403,6 +1438,38 @@ struct PersonCalibrationSheet: View {
             }
             .padding(.horizontal, 18)
             .padding(.top, 14)
+
+            HStack(spacing: 8) {
+                Image(systemName: refCount >= maxRefs ? "star.fill" : "star.leadinghalf.filled")
+                    .font(.caption2)
+                    .foregroundStyle(.yellow)
+                Text("\(refCount)/\(maxRefs) reference anchors")
+                    .font(.caption.weight(.medium))
+                    .monospacedDigit()
+                Text("•")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                Text(refCount >= maxRefs
+                    ? "Full — starring another face replaces the oldest anchor."
+                    : "\(person.dataLimits.reason) — star clear, varied angles and lighting.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                if isLocked {
+                    Label("Locked", systemImage: "lock.fill")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                } else if globalAutoRefreshAnchors {
+                    Label("Auto-updates on", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 18)
 
             if visible.isEmpty {
                 ContentUnavailableView(
@@ -1418,6 +1485,8 @@ struct PersonCalibrationSheet: View {
                             MemberFaceTile(
                                 member: member,
                                 displayName: displayName,
+                                referenceCount: refCount,
+                                maxReferenceCount: maxRefs,
                                 onToggleStar: {
                                     pushUndo(person)
                                     Task { await store.toggleReferenceFace(member.faceID, for: person.id) }
@@ -1443,7 +1512,7 @@ struct PersonCalibrationSheet: View {
                                 onOpenInViewer: {
                                     if let item = store.item(withID: member.itemID) {
                                         dismiss()
-                                        store.openViewer(item, showInfo: true)
+                                        store.openViewer(item, showInfo: true, seekTime: member.frameTime)
                                     }
                                 }
                             )
@@ -1459,7 +1528,10 @@ struct PersonCalibrationSheet: View {
     // MARK: Tab 3 — Per-Person Sensitivity & Model Insights
 
     private func sensitivityView(_ person: Person) -> some View {
-        ScrollView {
+        let limits = person.dataLimits
+        let activeGate = previewCounts?.effectiveAccept ?? person.effectiveAcceptThreshold
+        let activeAdj = previewCounts?.adjustment ?? person.thresholdAdjustment
+        return ScrollView {
             VStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Match Strictness for \(displayName)")
@@ -1492,18 +1564,43 @@ struct PersonCalibrationSheet: View {
 
                     Toggle("Include side-profile and lower-detail faces automatically", isOn: $includeSideProfiles)
                         .onChange(of: includeSideProfiles) { refreshPreview() }
+
+                    Toggle(
+                        "Dynamically adjust match threshold for \(displayName) based on pose spread & lookalikes",
+                        isOn: Binding(
+                            get: { dynamicThreshold },
+                            set: { newValue in
+                                guard dynamicThreshold != newValue else { return }
+                                pushUndo(person)
+                                dynamicThreshold = newValue
+                                refreshPreview()
+                                Task { await store.setDynamicThreshold(newValue, for: person.id) }
+                            }
+                        )
+                    )
                 }
                 .padding(16)
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Label("Learned Identity Model", systemImage: "wand.and.stars")
                             .font(.headline)
                         Spacer()
-                        if let acceptT = person.effectiveAcceptThreshold {
-                            let pct = Int(((1.0 - acceptT) * 100).rounded())
-                            Text("Adaptive Gate: \(pct)%")
+                        if let activeGate {
+                            let pct = Int(((1.0 - activeGate) * 100).rounded())
+                            let adjPct = Int(((-activeAdj) * 100).rounded())
+                            if dynamicThreshold && abs(adjPct) >= 1 {
+                                let deltaLabel = adjPct > 0 ? "+\(adjPct)% stricter" : "\(abs(adjPct))% broader"
+                                Text(deltaLabel)
+                                    .font(.caption2.weight(.semibold))
+                                    .monospacedDigit()
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background((adjPct > 0 ? Color.orange : accent.color).opacity(0.14), in: Capsule())
+                                    .foregroundStyle(adjPct > 0 ? .orange : accent.color)
+                            }
+                            Text("\(dynamicThreshold ? "Adaptive Gate" : "Manual Gate"): \(pct)%")
                                 .font(.caption.weight(.semibold))
                                 .monospacedDigit()
                                 .padding(.horizontal, 8)
@@ -1516,13 +1613,26 @@ struct PersonCalibrationSheet: View {
                     HStack(spacing: 10) {
                         statTile("Confirmed", "\(person.calibration.confirmedFaceIDs.count)", .green)
                         statTile("Rejected", "\(person.calibration.rejectedFaceIDs.count)", .orange)
-                        statTile("Anchors", "\(person.calibration.referenceFaceIDs.count)/8", .yellow)
-                        statTile("Max Prototypes", "\(min(24, max(1, person.calibration.confirmedFaceIDs.count)))", accent.color)
+                        statTile("Anchors", "\(person.calibration.referenceFaceIDs.count)/\(limits.maxReferenceAnchors)", .yellow)
+                        statTile("Max Prototypes", "\(min(limits.maxPrototypes, max(1, person.calibration.confirmedFaceIDs.count)))/\(limits.maxPrototypes)", accent.color)
                     }
 
-                    Text("Every confirmation, rejection, and reference star refines the discriminative face center, preserves diverse poses (up to 24 prototypes plus 96 recent confirmed anchors), tunes the match boundary, and updates the shared Fisher recognition metric.")
+                    Text("Dynamic face budget for \(displayName): up to \(limits.maxReferenceAnchors) reference anchors, \(limits.maxPrototypes) diverse prototypes, \(limits.maxConfirmedAnchors) confirmed anchors, and \(limits.maxSubModes) pose modes (\(limits.reason.lowercased())). Every confirmation, rejection, and reference star also updates the shared Fisher recognition metric.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    Toggle(
+                        "Lock reference anchors for \(displayName) (prevent automatic updates)",
+                        isOn: Binding(
+                            get: { person.calibration.anchorsLocked },
+                            set: { newValue in
+                                guard person.calibration.anchorsLocked != newValue else { return }
+                                pushUndo(person)
+                                anchorsLocked = newValue
+                                Task { await store.setAnchorsLocked(newValue, for: person.id) }
+                            }
+                        )
+                    )
                 }
                 .padding(16)
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1533,7 +1643,9 @@ struct PersonCalibrationSheet: View {
                             await store.updateCalibration(
                                 for: person.id,
                                 sensitivity: sensitivity,
-                                includeSideProfiles: includeSideProfiles
+                                includeSideProfiles: includeSideProfiles,
+                                lockReferenceAnchors: anchorsLocked,
+                                dynamicThreshold: dynamicThreshold
                             )
                         }
                     }
@@ -1583,7 +1695,9 @@ struct PersonCalibrationSheet: View {
                         await store.updateCalibration(
                             for: person.id,
                             sensitivity: sensitivity,
-                            includeSideProfiles: includeSideProfiles
+                            includeSideProfiles: includeSideProfiles,
+                            lockReferenceAnchors: anchorsLocked,
+                            dynamicThreshold: dynamicThreshold
                         )
                         dismiss()
                     }
@@ -1610,11 +1724,14 @@ struct PersonCalibrationSheet: View {
         previewTask?.cancel()
         let sens = sensitivity
         let side = includeSideProfiles
+        let dyn = dynamicThreshold
         let allIDs = store.allPhotoIDs
         if let p = person,
            p.calibration.sensitivity == sens,
-           p.calibration.includeSideProfiles == side {
-            previewCounts = (matched: p.itemIDs.count, doubt: p.doubtCount)
+           p.calibration.includeSideProfiles == side,
+           p.calibration.isDynamicThresholdEnabled == dyn,
+           let acceptT = p.effectiveAcceptThreshold {
+            previewCounts = (matched: p.itemIDs.count, doubt: p.doubtCount, effectiveAccept: acceptT, adjustment: p.thresholdAdjustment)
         }
         previewTask = Task {
             try? await Task.sleep(nanoseconds: 16_000_000)
@@ -1623,10 +1740,11 @@ struct PersonCalibrationSheet: View {
                 personID: personID,
                 sensitivity: sens,
                 includeSideProfiles: side,
+                dynamicThreshold: dyn,
                 existingItemIDs: allIDs
             )
             if !Task.isCancelled {
-                previewCounts = (matched: counts.matchedCount, doubt: counts.doubtCount)
+                previewCounts = (matched: counts.matchedCount, doubt: counts.doubtCount, effectiveAccept: counts.effectiveAccept, adjustment: counts.adjustment)
             }
         }
     }
@@ -1637,6 +1755,8 @@ struct PersonCalibrationSheet: View {
 private struct MemberFaceTile: View {
     let member: PersonFaceMember
     let displayName: String
+    let referenceCount: Int
+    var maxReferenceCount: Int = 8
     let onToggleStar: () -> Void
     let onReject: () -> Void
     let onInspectFull: () -> Void
@@ -1676,7 +1796,11 @@ private struct MemberFaceTile: View {
                                     .background(.black.opacity(0.60), in: Circle())
                             }
                             .buttonStyle(.plain)
-                            .help(member.isReference ? "Remove Reference Star" : "Use as Reference Anchor")
+                            .help(member.isReference
+                                ? "Remove Reference Star"
+                                : (referenceCount >= maxReferenceCount
+                                    ? "Replace oldest anchor with this face (\(referenceCount)/\(maxReferenceCount) full)"
+                                    : "Use as Reference Anchor"))
                         } else if isVideo {
                             Image(systemName: "video.fill")
                                 .font(.caption2.weight(.semibold))
@@ -1944,7 +2068,7 @@ private struct FullPhotoLightboxOverlay: View {
 
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
-                    FaceCropImage(itemID: context.itemID, faceRect: context.faceRect)
+                    FaceCropImage(itemID: context.itemID, faceRect: context.faceRect, frameTime: context.frameTime)
                         .frame(width: 34, height: 34)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(
@@ -2003,7 +2127,7 @@ private struct FullPhotoLightboxOverlay: View {
                         Button {
                             onClose()
                             store.calibratingPersonID = nil
-                            store.openViewer(item, showInfo: true)
+                            store.openViewer(item, showInfo: true, seekTime: context.frameTime)
                         } label: {
                             Label("Open in Viewer", systemImage: "arrow.up.forward.square")
                         }

@@ -41,7 +41,7 @@ struct ViewerView: View {
             HStack(spacing: 0) {
                 ZStack {
                     if let player {
-                        VideoPlayer(player: player)
+                        NativeVideoPlayer(player: player)
                     } else if let image {
                         Image(nsImage: image)
                             .resizable()
@@ -501,6 +501,12 @@ struct ViewerView: View {
                     ? nil : ["AVURLAssetHTTPHeaderFieldsKey": access.headers]
                 let asset = AVURLAsset(url: access.url, options: options)
                 let p = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+                if let pending = store.pendingViewerSeekTime, pending.itemID == item.id {
+                    store.pendingViewerSeekTime = nil
+                    let target = CMTime(seconds: max(0, pending.seconds), preferredTimescale: 600)
+                    await p.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                }
+                guard !Task.isCancelled else { return }
                 player = p
                 p.play()
             }
@@ -857,6 +863,35 @@ struct InfoPanel: View {
             parts.append("ISO \(iso)")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " • ")
+    }
+}
+
+// MARK: - AppKit video player (avoids SwiftUI _AVKit_SwiftUI.VideoPlayer crash)
+
+struct NativeVideoPlayer: NSViewRepresentable {
+    let player: AVPlayer
+    var controlsStyle: AVPlayerViewControlsStyle = .floating
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = controlsStyle
+        view.showsFullScreenToggleButton = false
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.controlsStyle != controlsStyle {
+            view.controlsStyle = controlsStyle
+        }
+        if view.player !== player {
+            view.player = player
+        }
+    }
+
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) {
+        view.player?.pause()
+        view.player = nil
     }
 }
 

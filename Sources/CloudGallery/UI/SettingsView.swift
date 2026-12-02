@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The Settings window (⌘,): General, Appearance, Sources and About.
+/// The Settings window (⌘,): General, Appearance, Sources, Faces, Hidden and About.
 struct SettingsView: View {
     @State private var accent = SystemAccent.shared
     @State private var updater = AppUpdater.shared
@@ -14,6 +14,8 @@ struct SettingsView: View {
                 .tabItem { Label("Appearance", systemImage: "paintbrush") }
             SourcesView(showsDone: false)
                 .tabItem { Label("Sources", systemImage: "externaldrive.connected.to.line.below") }
+            FacesSettings()
+                .tabItem { Label("Faces", systemImage: "face.smiling") }
             HiddenSettings()
                 .tabItem { Label("Hidden", systemImage: "eye.slash") }
             AboutSettings()
@@ -439,5 +441,175 @@ private struct HiddenSettings: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct FacesSettings: View {
+    @Environment(LibraryStore.self) private var store
+    @State private var accent = SystemAccent.shared
+    @State private var faceDataSize: Int64 = 0
+
+    @AppStorage("scanFaces") private var scanFaces = true
+    @AppStorage("autoRefreshReferenceAnchors") private var autoRefreshReferenceAnchors = true
+    @AppStorage("scanOnlineVideosSlowly") private var scanOnlineVideosSlowly = false
+    @AppStorage("scanOnlineVideosOnlyOnCharging") private var scanOnlineVideosOnlyOnCharging = false
+
+    private var totalPeopleCount: Int {
+        store.people.count + store.hiddenPeople.count
+    }
+
+    var body: some View {
+        Form {
+            Section("Recognition") {
+                Toggle("Group photos and videos by the people in them", isOn: $scanFaces)
+                Toggle("Auto-update reference anchors with diverse new looks", isOn: $autoRefreshReferenceAnchors)
+                    .disabled(!scanFaces)
+
+                HStack(spacing: 12) {
+                    Toggle("Slowly scan online videos in the cloud for faces", isOn: $scanOnlineVideosSlowly)
+                        .disabled(!scanFaces)
+                    Spacer(minLength: 8)
+                    if scanFaces && scanOnlineVideosSlowly, let progress = store.onlineVideoScanProgress {
+                        OnlineVideoScanLoadingBar(progress: progress)
+                    }
+                }
+
+                Toggle("Only scan online videos while charging", isOn: $scanOnlineVideosOnlyOnCharging)
+                    .disabled(!scanFaces)
+                    .padding(.leading, 20)
+
+                Text("Faces are aligned and matched on this Mac using small previews and per-person calibration; nothing is uploaded. When auto-update is on, crisp distinct poses can refresh each person's dynamic reference anchors over time unless locked in Calibrate. Online video scanning is off by default, samples frames gently without saving full videos to disk, and can be restricted to charging power. Place names use Apple's geocoder with approximate coordinates.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Face Data & Optimisation") {
+                LabeledContent("People indexed") {
+                    Text("\(totalPeopleCount) \(totalPeopleCount == 1 ? "person" : "people") (\(store.hiddenPeople.count) hidden)")
+                        .foregroundStyle(.secondary)
+                }
+
+                LabeledContent("Face database") {
+                    HStack(spacing: 10) {
+                        Text(ByteCountFormatter.string(fromByteCount: faceDataSize, countStyle: .file))
+                            .foregroundStyle(.secondary)
+                        Button {
+                            optimizeFaces()
+                        } label: {
+                            if store.isOptimizingFaceData {
+                                HStack(spacing: 6) {
+                                    MinimalLoader(size: 12, lineWidth: 1.5)
+                                    Text("Optimising…")
+                                }
+                            } else {
+                                Text("Optimise Face Data")
+                            }
+                        }
+                        .disabled(store.isOptimizingFaceData || (faceDataSize == 0 && totalPeopleCount == 0))
+                    }
+                }
+
+                if store.isOptimizingFaceData {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ProgressView(value: min(max(store.faceOptimizationProgress, 0), 1), total: 1)
+                            .progressViewStyle(.linear)
+                            .tint(accent.color)
+                        HStack {
+                            Text(store.faceOptimizationStage ?? "Optimising face data…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(Int((store.faceOptimizationProgress * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } else if let summary = store.lastFaceOptimizationSummary {
+                    Label(optimizationStatusText(summary), systemImage: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Text("Optimising removes stale records from deleted items, merges duplicate video-frame detections, compacts legacy fields, prunes broken calibration references, and refines unlocked reference anchors up to each person's dynamic capacity.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Maintenance") {
+                HStack {
+                    Button("Re-scan Faces (Keep Names)") {
+                        Task {
+                            await store.rescanFacesPreservingNames()
+                            refreshFaceDataSize()
+                        }
+                    }
+                    .disabled(store.isOptimizingFaceData)
+                    Spacer()
+                    Button("Reset People & Places", role: .destructive) {
+                        Task {
+                            await store.resetPeopleAndPlaces()
+                            refreshFaceDataSize()
+                        }
+                    }
+                    .disabled(store.isOptimizingFaceData)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .animation(.easeOut(duration: 0.2), value: store.isOptimizingFaceData)
+        .animation(.easeOut(duration: 0.15), value: store.faceOptimizationProgress)
+        .onChange(of: scanFaces) { store.restartInsights() }
+        .onChange(of: scanOnlineVideosSlowly) { store.restartInsights() }
+        .onChange(of: scanOnlineVideosOnlyOnCharging) { store.handleOnlineVideoChargingStateChanged() }
+        .onAppear {
+            refreshFaceDataSize()
+            Task { await store.refreshOnlineVideoScanProgress() }
+        }
+    }
+
+    @MainActor
+    private func refreshFaceDataSize() {
+        Task {
+            faceDataSize = await store.faceDataSizeBytes()
+        }
+    }
+
+    @MainActor
+    private func optimizeFaces() {
+        Task {
+            _ = await store.optimizeFaceData()
+            refreshFaceDataSize()
+        }
+    }
+
+    private func optimizationStatusText(_ summary: FaceDataOptimizationSummary) -> String {
+        var parts: [String] = []
+        if summary.removedStaleFaces > 0 {
+            parts.append("removed \(summary.removedStaleFaces) stale")
+        }
+        if summary.deduplicatedFaces > 0 {
+            parts.append("merged \(summary.deduplicatedFaces) duplicate")
+        }
+        if summary.compactedLegacyFields > 0 {
+            parts.append("compacted \(summary.compactedLegacyFields) legacy")
+        }
+        if summary.prunedCalibrationRefs > 0 {
+            parts.append("pruned \(summary.prunedCalibrationRefs) broken refs")
+        }
+        if summary.anchorsRefinedPeople > 0 {
+            let suffix = summary.anchorsRefinedPeople == 1 ? "person" : "people"
+            parts.append("refined anchors for \(summary.anchorsRefinedPeople) \(suffix)")
+        }
+        if summary.savedBytes > 0 {
+            let freed = ByteCountFormatter.string(fromByteCount: summary.savedBytes, countStyle: .file)
+            parts.append("freed \(freed)")
+        }
+        if parts.isEmpty {
+            let faceLabel = summary.afterFaces == 1 ? "face" : "faces"
+            let peopleLabel = totalPeopleCount == 1 ? "person" : "people"
+            return "Face data is already optimised (\(summary.afterFaces) \(faceLabel) across \(totalPeopleCount) \(peopleLabel))."
+        }
+        return "Optimised: " + parts.joined(separator: ", ") + "."
     }
 }

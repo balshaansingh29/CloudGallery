@@ -30,7 +30,7 @@ struct VideoTrimView: View {
                 Spacer().frame(height: 56)
 
                 if let player {
-                    VideoPlayer(player: player)
+                    NativeVideoPlayer(player: player, controlsStyle: .inline)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .padding(.horizontal, 24)
                 } else {

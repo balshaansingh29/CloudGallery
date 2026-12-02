@@ -16,9 +16,6 @@ struct SourcesView: View {
     @AppStorage("GOOGLE_CLIENT_ID") private var googleID = ""
     @AppStorage("DROPBOX_APP_KEY") private var dropboxKey = ""
     @AppStorage("cacheThumbnailsOnDisk") private var cacheThumbs = true
-    @AppStorage("scanFaces") private var scanFaces = true
-    @AppStorage("scanOnlineVideosSlowly") private var scanOnlineVideosSlowly = false
-    @AppStorage("scanOnlineVideosOnlyOnCharging") private var scanOnlineVideosOnlyOnCharging = false
     @AppStorage("thumbnailCacheLimitMB") private var cacheLimitMB = 300
     @State private var trimTask: Task<Void, Never>?
 
@@ -126,35 +123,6 @@ struct SourcesView: View {
                     }
                 }
 
-                Section("People") {
-                    Toggle("Group photos and videos by the people in them", isOn: $scanFaces)
-                    HStack(spacing: 12) {
-                        Toggle("Slowly scan online videos in the cloud for faces", isOn: $scanOnlineVideosSlowly)
-                            .disabled(!scanFaces)
-                        Spacer(minLength: 8)
-                        if scanFaces && scanOnlineVideosSlowly, let progress = store.onlineVideoScanProgress {
-                            OnlineVideoScanLoadingBar(progress: progress)
-                        }
-                    }
-                    Toggle("Only scan online videos while charging", isOn: $scanOnlineVideosOnlyOnCharging)
-                        .disabled(!scanFaces)
-                        .padding(.leading, 20)
-                    Text("Faces are aligned and matched on this Mac using small previews and per-person calibration; nothing is uploaded. Online video scanning is off by default, gently samples a few frames over time without saving full videos to disk, and can be limited to charging power. Place names use Apple's geocoder, which receives approximate coordinates.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Button("Re-scan Faces (Keep Names)") {
-                            Task { await store.rescanFacesPreservingNames() }
-                        }
-                        Spacer()
-                        Button("Reset People & Places", role: .destructive) {
-                            Task {
-                                await InsightsEngine.shared.reset()
-                                await store.refreshOnlineVideoScanProgress()
-                            }
-                        }
-                    }
-                }
-
                 Section("Storage") {
                     Toggle("Keep thumbnails on disk", isOn: $cacheThumbs)
                     if cacheThumbs {
@@ -209,14 +177,10 @@ struct SourcesView: View {
         }
         .padding(20)
         .onChange(of: cacheLimitMB) { scheduleTrim() }
-        .onChange(of: scanFaces) { store.restartInsights() }
-        .onChange(of: scanOnlineVideosSlowly) { store.restartInsights() }
-        .onChange(of: scanOnlineVideosOnlyOnCharging) { store.handleOnlineVideoChargingStateChanged() }
         .onAppear {
             refreshCacheSize()
             detected = LocalFolderProvider.detectSyncedFolders()
             showIDs = ProviderKind.allCases.contains { !$0.isConfigured }
-            Task { await store.refreshOnlineVideoScanProgress() }
         }
     }
 
@@ -257,7 +221,7 @@ struct SourcesView: View {
     }
 }
 
-private struct OnlineVideoScanLoadingBar: View {
+struct OnlineVideoScanLoadingBar: View {
     let progress: OnlineVideoScanProgress
     @State private var accent = SystemAccent.shared
 
