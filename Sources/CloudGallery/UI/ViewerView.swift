@@ -119,9 +119,17 @@ struct ViewerView: View {
                 )
 
                 if showInfo {
-                    InfoPanel(item: item, highlightedFaceRect: $highlightedFaceRect)
-                        .frame(width: 300)
-                        .transition(.move(edge: .trailing))
+                    InfoPanel(
+                        item: item,
+                        highlightedFaceRect: $highlightedFaceRect,
+                        onSeekVideo: item.kind == .video ? { seconds in
+                            guard let player else { return }
+                            let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+                            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                        } : nil
+                    )
+                    .frame(width: 300)
+                    .transition(.move(edge: .trailing))
                 }
             }
 
@@ -519,6 +527,7 @@ struct ViewerView: View {
 struct InfoPanel: View {
     let item: MediaItem
     @Binding var highlightedFaceRect: CGRect?
+    var onSeekVideo: ((Double) -> Void)? = nil
     @Environment(LibraryStore.self) private var store
     @State private var faces: [ItemFacePreview] = []
 
@@ -529,10 +538,55 @@ struct InfoPanel: View {
                 row("Name", item.name)
                 row("Date", item.date.formatted(date: .abbreviated, time: .shortened))
                 if let w = item.width, let h = item.height { row("Dimensions", "\(w) × \(h)") }
+                if item.kind == .video, let d = item.duration, d > 0 {
+                    row("Duration", Self.durationLabel(d))
+                }
                 if let clip = store.liveVideo(for: item) {
                     row("Live Photo", "Yes — \(ByteCountFormatter.string(fromByteCount: clip.size, countStyle: .file)) motion clip")
                 }
                 row("Size", ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
+
+                let resolvedPlace = store.placeName(for: item)
+                let hasGPS = PlaceKey.isValid(item.latitude, item.longitude)
+                if resolvedPlace != nil || hasGPS {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Location").font(.caption).foregroundStyle(.white.opacity(0.6))
+                        if let resolvedPlace, !resolvedPlace.isEmpty {
+                            Text(resolvedPlace).font(.callout).textSelection(.enabled)
+                        }
+                        if hasGPS, let lat = item.latitude, let lon = item.longitude {
+                            Text(Self.coordinateLabel(lat: lat, lon: lon))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.72))
+                                .textSelection(.enabled)
+                        }
+                        Button {
+                            store.closeViewer()
+                            if let resolvedPlace,
+                               let group = store.placeGroups.first(where: { $0.name.caseInsensitiveCompare(resolvedPlace) == .orderedSame }) {
+                                store.selection = .place(group.name)
+                            } else {
+                                store.selection = .places
+                            }
+                        } label: {
+                            Label("Open in Places", systemImage: "mappin.and.ellipse")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                if let cameraText = Self.cameraDisplayName(make: item.cameraMake, model: item.cameraModel) {
+                    row("Camera", cameraText)
+                }
+                if let lens = item.lensModel, !lens.isEmpty {
+                    row("Lens", lens)
+                }
+                if let exposure = Self.exposureSummary(item) {
+                    row("Exposure", exposure)
+                }
+
                 if let account = store.account(for: item) {
                     row("Source", "\(account.kind.title) — \(account.displayName)")
                 }
@@ -552,7 +606,7 @@ struct InfoPanel: View {
                 if !faces.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("People in Photo")
+                            Text(item.kind == .video ? "People in Video" : "People in Photo")
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.6))
                             Spacer()
@@ -598,7 +652,7 @@ struct InfoPanel: View {
         }()
 
         HStack(spacing: 10) {
-            FaceCropImage(itemID: face.itemID, faceRect: face.faceRect)
+            FaceCropImage(itemID: face.itemID, faceRect: face.faceRect, frameTime: face.frameTime)
                 .frame(width: 42, height: 42)
                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(
@@ -640,6 +694,22 @@ struct InfoPanel: View {
             }
 
             Spacer(minLength: 4)
+
+            if let ft = face.frameTime, let onSeekVideo {
+                Button {
+                    onSeekVideo(ft)
+                } label: {
+                    Text(Self.timestampLabel(ft))
+                        .font(.caption2.weight(.semibold))
+                        .monospacedDigit()
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.white.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+                .buttonStyle(.plain)
+                .help("Jump video to \(Self.timestampLabel(ft))")
+            }
 
             if let person = matchedPerson {
                 Menu {
@@ -725,6 +795,68 @@ struct InfoPanel: View {
             Text(label).font(.caption).foregroundStyle(.white.opacity(0.6))
             Text(value).font(.callout).textSelection(.enabled)
         }
+    }
+
+    private static func timestampLabel(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private static func durationLabel(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        if total >= 3600 {
+            return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+        }
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private static func coordinateLabel(lat: Double, lon: Double) -> String {
+        let ns = lat >= 0 ? "N" : "S"
+        let ew = lon >= 0 ? "E" : "W"
+        return String(format: "%.4f° %@, %.4f° %@", abs(lat), ns, abs(lon), ew)
+    }
+
+    private static func cameraDisplayName(make: String?, model: String?) -> String? {
+        let cleanMake = make?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cleanMake.isEmpty && !cleanModel.isEmpty {
+            if cleanModel.lowercased().hasPrefix(cleanMake.lowercased()) {
+                return cleanModel
+            }
+            return "\(cleanMake) \(cleanModel)"
+        }
+        if !cleanModel.isEmpty { return cleanModel }
+        if !cleanMake.isEmpty { return cleanMake }
+        return nil
+    }
+
+    private static func exposureSummary(_ item: MediaItem) -> String? {
+        var parts: [String] = []
+        if let fl = item.focalLength, fl > 0 {
+            if abs(fl.rounded() - fl) < 0.05 {
+                parts.append("\(Int(fl.rounded())) mm")
+            } else {
+                parts.append(String(format: "%.1f mm", fl))
+            }
+        }
+        if let ap = item.aperture, ap > 0 {
+            if abs(ap.rounded() - ap) < 0.05 {
+                parts.append("ƒ/\(Int(ap.rounded()))")
+            } else {
+                parts.append(String(format: "ƒ/%.1f", ap))
+            }
+        }
+        if let exp = item.exposureTime, exp > 0 {
+            if exp < 0.75 {
+                parts.append("1/\(max(1, Int((1.0 / exp).rounded()))) s")
+            } else {
+                parts.append(String(format: "%.1f s", exp))
+            }
+        }
+        if let iso = item.iso, iso > 0 {
+            parts.append("ISO \(iso)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " • ")
     }
 }
 

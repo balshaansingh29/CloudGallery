@@ -17,6 +17,8 @@ struct SourcesView: View {
     @AppStorage("DROPBOX_APP_KEY") private var dropboxKey = ""
     @AppStorage("cacheThumbnailsOnDisk") private var cacheThumbs = true
     @AppStorage("scanFaces") private var scanFaces = true
+    @AppStorage("scanOnlineVideosSlowly") private var scanOnlineVideosSlowly = false
+    @AppStorage("scanOnlineVideosOnlyOnCharging") private var scanOnlineVideosOnlyOnCharging = false
     @AppStorage("thumbnailCacheLimitMB") private var cacheLimitMB = 300
     @State private var trimTask: Task<Void, Never>?
 
@@ -125,8 +127,19 @@ struct SourcesView: View {
                 }
 
                 Section("People") {
-                    Toggle("Group photos by the people in them", isOn: $scanFaces)
-                    Text("Faces are aligned and matched on this Mac using small previews and per-person calibration; nothing is uploaded. Place names use Apple's geocoder, which receives approximate coordinates.")
+                    Toggle("Group photos and videos by the people in them", isOn: $scanFaces)
+                    HStack(spacing: 12) {
+                        Toggle("Slowly scan online videos in the cloud for faces", isOn: $scanOnlineVideosSlowly)
+                            .disabled(!scanFaces)
+                        Spacer(minLength: 8)
+                        if scanFaces && scanOnlineVideosSlowly, let progress = store.onlineVideoScanProgress {
+                            OnlineVideoScanLoadingBar(progress: progress)
+                        }
+                    }
+                    Toggle("Only scan online videos while charging", isOn: $scanOnlineVideosOnlyOnCharging)
+                        .disabled(!scanFaces)
+                        .padding(.leading, 20)
+                    Text("Faces are aligned and matched on this Mac using small previews and per-person calibration; nothing is uploaded. Online video scanning is off by default, gently samples a few frames over time without saving full videos to disk, and can be limited to charging power. Place names use Apple's geocoder, which receives approximate coordinates.")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Button("Re-scan Faces (Keep Names)") {
@@ -134,7 +147,10 @@ struct SourcesView: View {
                         }
                         Spacer()
                         Button("Reset People & Places", role: .destructive) {
-                            Task { await InsightsEngine.shared.reset() }
+                            Task {
+                                await InsightsEngine.shared.reset()
+                                await store.refreshOnlineVideoScanProgress()
+                            }
                         }
                     }
                 }
@@ -168,8 +184,10 @@ struct SourcesView: View {
                         Text(ByteCountFormatter.string(fromByteCount: cacheSize, countStyle: .file))
                             .foregroundStyle(.secondary)
                         Button("Clear") {
-                            CacheManager.clear()
-                            refreshCacheSize()
+                            Task {
+                                await CacheManager.clear()
+                                refreshCacheSize()
+                            }
                         }
                     }
                 }
@@ -191,10 +209,14 @@ struct SourcesView: View {
         }
         .padding(20)
         .onChange(of: cacheLimitMB) { scheduleTrim() }
+        .onChange(of: scanFaces) { store.restartInsights() }
+        .onChange(of: scanOnlineVideosSlowly) { store.restartInsights() }
+        .onChange(of: scanOnlineVideosOnlyOnCharging) { store.handleOnlineVideoChargingStateChanged() }
         .onAppear {
             refreshCacheSize()
             detected = LocalFolderProvider.detectSyncedFolders()
             showIDs = ProviderKind.allCases.contains { !$0.isConfigured }
+            Task { await store.refreshOnlineVideoScanProgress() }
         }
     }
 
@@ -206,7 +228,7 @@ struct SourcesView: View {
         trimTask = Task {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled else { return }
-            await Task.detached { CacheManager.trimThumbnails() }.value
+            await Task.detached { await CacheManager.trimThumbnails() }.value
             refreshCacheSize()
         }
     }
@@ -232,5 +254,54 @@ struct SourcesView: View {
         Task {
             cacheSize = await Task.detached { CacheManager.sizeOnDisk() }.value
         }
+    }
+}
+
+private struct OnlineVideoScanLoadingBar: View {
+    let progress: OnlineVideoScanProgress
+    @State private var accent = SystemAccent.shared
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Capsule()
+                .fill(Color.primary.opacity(0.14))
+                .frame(width: 86, height: 5)
+                .overlay(alignment: .leading) {
+                    GeometryReader { geo in
+                        let raw = progress.fraction
+                        let fillFraction = progress.completed > 0 ? max(raw, 0.05) : 0.0
+                        let barColor: Color = (progress.isFinished && progress.completed >= progress.total)
+                            ? .green
+                            : accent.color
+                        Capsule()
+                            .fill(barColor)
+                            .frame(width: geo.size.width * fillFraction)
+                    }
+                }
+                .animation(.easeOut(duration: 0.2), value: progress.completed)
+
+            if progress.isPaused {
+                HStack(spacing: 4) {
+                    if progress.pauseReason == .waitingForCharger {
+                        Image(systemName: "bolt.slash")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("Paused \(progress.completed)/\(progress.total)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .help(progress.pauseReason == .waitingForCharger
+                      ? "Paused until this Mac is charging"
+                      : "Paused while playing video")
+            } else {
+                Text("\(progress.completed)/\(progress.total)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Online video face scan progress: \(progress.completed) of \(progress.total)")
     }
 }

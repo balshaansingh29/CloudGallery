@@ -57,7 +57,7 @@ struct PeekView: View {
                                         return "Person"
                                     }()
                                     HStack(spacing: 5) {
-                                        FaceCropImage(itemID: f.itemID, faceRect: f.faceRect)
+                                        FaceCropImage(itemID: f.itemID, faceRect: f.faceRect, frameTime: f.frameTime)
                                             .frame(width: 22, height: 22)
                                             .clipShape(Circle())
                                         Text(label)

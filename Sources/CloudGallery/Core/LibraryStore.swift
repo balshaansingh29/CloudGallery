@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit.ps
 import Observation
 import SwiftUI
 
@@ -44,6 +45,78 @@ enum SyncState: Equatable {
     case syncing(Int)
     case failed(String)
     case done(Date)
+}
+
+enum OnlineVideoScanPauseReason: Equatable, Sendable {
+    case videoPlayback
+    case waitingForCharger
+}
+
+struct OnlineVideoScanProgress: Equatable, Sendable {
+    var completed: Int
+    var total: Int
+    var isPaused: Bool = false
+    var pauseReason: OnlineVideoScanPauseReason? = nil
+    var isFinished: Bool = false
+
+    var fraction: Double {
+        guard total > 0 else { return isFinished ? 1 : 0 }
+        return min(max(Double(completed) / Double(total), 0), 1)
+    }
+}
+
+@MainActor
+private final class PowerSourceMonitor {
+    nonisolated(unsafe) private var runLoopSource: CFRunLoopSource?
+    private let onChange: @MainActor () -> Void
+
+    init(onChange: @escaping @MainActor () -> Void) {
+        self.onChange = onChange
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        if let source = IOPSNotificationCreateRunLoopSource({ ctx in
+            guard let ctx else { return }
+            let box = Unmanaged<PowerSourceMonitor>.fromOpaque(ctx).takeUnretainedValue()
+            Task { @MainActor [weak box] in
+                box?.onChange()
+            }
+        }, context)?.takeRetainedValue() {
+            self.runLoopSource = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        }
+    }
+
+    deinit {
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
+        }
+    }
+
+    nonisolated static func isOnExternalPower() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return true }
+        if let type = IOPSGetProvidingPowerSourceType(info)?.takeRetainedValue() as String? {
+            if type == kIOPSACPowerValue { return true }
+            if type == kIOPSBatteryPowerValue { return false }
+        }
+        guard let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef], !list.isEmpty else {
+            return true
+        }
+        for ps in list {
+            if let desc = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any],
+               let state = desc[kIOPSPowerSourceStateKey] as? String,
+               state == kIOPSACPowerValue {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+struct ActivityProgress: Identifiable, Equatable, Sendable {
+    let id: String
+    var label: String
+    var detail: String
+    var symbol: String
+    var fraction: Double?
 }
 
 struct MediaSection: Identifiable, Sendable {
@@ -130,7 +203,7 @@ enum SnapshotBuilder {
             if live.hidden.contains(item.id) { continue }
             index.counts.total += 1
             if item.kind == .photo { index.counts.photos += 1 } else { index.counts.videos += 1 }
-            if item.latitude != nil { index.counts.located += 1 }
+            if PlaceKey.isValid(item.latitude, item.longitude) { index.counts.located += 1 }
             stats[item.accountID, default: [:]][item.folder, default: Stat()].bump(item.date)
             if item.date >= recentCutoff { index.smart.recents += 1 }
             if live.map[item.id] != nil { index.smart.live += 1 }
@@ -146,7 +219,8 @@ enum SnapshotBuilder {
     /// Stage 2 — runs on every selection / search / grouping change. Cheap: no sorting, no re-pairing.
     static func buildView(
         index: LibraryIndex, selection: SidebarSelection, query: SearchQuery,
-        favorites: Set<String>, albumMembers: Set<String>, grouping: Grouping
+        favorites: Set<String>, albumMembers: Set<String>, grouping: Grouping,
+        placeCells: [String: String] = [:]
     ) -> ViewSnapshot {
         var view = ViewSnapshot()
         let recentCutoff = Date().addingTimeInterval(-30 * 86_400)
@@ -162,7 +236,7 @@ enum SnapshotBuilder {
                 case .favorites: inSelection = favorites.contains(item.id)
                 case .photos: inSelection = item.kind == .photo
                 case .videos: inSelection = item.kind == .video
-                case .places: inSelection = item.latitude != nil
+                case .places: inSelection = PlaceKey.isValid(item.latitude, item.longitude)
                 case .userAlbum, .person, .place: inSelection = albumMembers.contains(item.id)
                 case .account(let id): inSelection = item.accountID == id
                 case .folder(let id, let path):
@@ -177,8 +251,10 @@ enum SnapshotBuilder {
                 }
                 guard inSelection else { return false }
                 if query.isEmpty { return true }
+                let placeName = LibraryStore.resolvedPlaceName(for: item, cells: placeCells)
                 return query.matches(item, isLive: index.liveMap[item.id] != nil,
-                                     isFavorite: favorites.contains(item.id))
+                                     isFavorite: favorites.contains(item.id),
+                                     placeName: placeName)
             }
         }
 
@@ -357,10 +433,17 @@ final class LibraryStore {
     private(set) var hiddenPeople: [Person] = []
     private(set) var ignoredFolders: [IgnoredFolder] = []
     private(set) var placeGroups: [PlaceGroup] = []
+    private(set) var placeNamesByCell: [String: String] = [:]
     private(set) var insightsStatus: String?
+    private(set) var faceScanProgress: ActivityProgress?
+    private(set) var placesScanProgress: ActivityProgress?
+    private(set) var onlineVideoScanProgress: OnlineVideoScanProgress?
     @ObservationIgnored private var peopleMembers: [String: Set<String>] = [:]
     @ObservationIgnored private var placeMembers: [String: Set<String>] = [:]
     @ObservationIgnored private var insightsTask: Task<Void, Never>?
+    @ObservationIgnored private var insightsGeneration = 0
+    @ObservationIgnored private var isExtractingOnlineVideoFrame = false
+    @ObservationIgnored private var powerMonitor: PowerSourceMonitor?
     var showAllAlbums = false
     var showAllPeople = false
     var showAllPlaces = false
@@ -411,6 +494,80 @@ final class LibraryStore {
         }
     }
 
+    var sidebarProcesses: [ActivityProgress] {
+        var list: [ActivityProgress] = []
+        if let busy = busyMessage {
+            let pct = busyProgress.map { " \(Int(($0 * 100).rounded()))%" } ?? ""
+            list.append(ActivityProgress(
+                id: "busy",
+                label: busy,
+                detail: "\(busy)\(pct)",
+                symbol: "arrow.up.doc",
+                fraction: busyProgress
+            ))
+        }
+        if isSyncing {
+            let imported = syncStates.values.reduce(0) { total, state in
+                if case .syncing(let n) = state { return total + n }
+                return total
+            }
+            list.append(ActivityProgress(
+                id: "import",
+                label: imported > 0 ? "Importing \(imported)" : "Syncing…",
+                detail: imported > 0 ? "Importing from sources (\(imported) items found)" : "Syncing sources…",
+                symbol: "arrow.triangle.2.circlepath",
+                fraction: nil
+            ))
+        }
+        if let faceScanProgress {
+            list.append(faceScanProgress)
+        }
+        if let placesScanProgress {
+            list.append(placesScanProgress)
+        }
+        if let video = onlineVideoScanProgress, !video.isFinished {
+            let label: String
+            let detail: String
+            let symbol: String
+            if video.isPaused {
+                label = "Paused \(video.completed)/\(video.total)"
+                switch video.pauseReason {
+                case .waitingForCharger:
+                    detail = "Online video face scan paused until Mac is charging (\(video.completed)/\(video.total))"
+                    symbol = "bolt.slash"
+                case .videoPlayback, nil:
+                    detail = "Online video face scan paused while playing video (\(video.completed)/\(video.total))"
+                    symbol = "video"
+                }
+            } else {
+                label = "Videos \(video.completed)/\(video.total)"
+                detail = "Scanning online videos for faces (\(video.completed) of \(video.total))"
+                symbol = "video"
+            }
+            list.append(ActivityProgress(
+                id: "onlineVideos",
+                label: label,
+                detail: detail,
+                symbol: symbol,
+                fraction: video.fraction
+            ))
+        }
+        if isScanningDuplicates {
+            list.append(ActivityProgress(
+                id: "duplicates",
+                label: "Duplicates…",
+                detail: duplicateProgress ?? "Scanning library for duplicates…",
+                symbol: "square.on.square",
+                fraction: nil
+            ))
+        }
+        return list
+    }
+
+    var sidebarProgress: ActivityProgress? {
+        sidebarProcesses.first
+    }
+
     var viewerItem: MediaItem? { viewerItemID.flatMap { itemsByID[$0] } }
 
     /// The motion clip paired with a still photo, if it is a Live Photo.
@@ -420,6 +577,24 @@ final class LibraryStore {
 
     func account(for item: MediaItem) -> Account? {
         accounts.first { $0.id == item.accountID }
+    }
+
+    nonisolated static func resolvedPlaceName(for item: MediaItem, cells: [String: String]) -> String? {
+        if PlaceKey.isValid(item.latitude, item.longitude),
+           let lat = item.latitude, let lon = item.longitude {
+            let cellName = cells[PlaceKey.cell(lat, lon)]
+            if let cellName, !cellName.isEmpty {
+                return cellName
+            }
+        }
+        if let localName = item.locationName, !localName.isEmpty {
+            return localName
+        }
+        return nil
+    }
+
+    func placeName(for item: MediaItem) -> String? {
+        Self.resolvedPlaceName(for: item, cells: placeNamesByCell)
     }
 
     var title: String {
@@ -452,11 +627,16 @@ final class LibraryStore {
             ignoredFolders = p.ignoredFolders ?? []
         }
         isLoaded = true
+        if powerMonitor == nil {
+            powerMonitor = PowerSourceMonitor { [weak self] in
+                self?.handleOnlineVideoChargingStateChanged()
+            }
+        }
         ShareExport.cleanStaging()
         rebuild()
         syncAll()
         startAutoSync()
-        Task.detached(priority: .background) { CacheManager.trimThumbnails() }
+        Task.detached(priority: .background) { await CacheManager.trimThumbnails() }
     }
 
     // MARK: Auto refresh
@@ -562,11 +742,13 @@ final class LibraryStore {
             members = placeMembers[name] ?? []
         }
         let grouping = self.grouping
+        let placeCells = self.placeNamesByCell
 
         Task.detached(priority: .userInitiated) { [weak self] in
             let view = SnapshotBuilder.buildView(
                 index: index, selection: selection, query: query,
-                favorites: favorites, albumMembers: members, grouping: grouping)
+                favorites: favorites, albumMembers: members, grouping: grouping,
+                placeCells: placeCells)
             await MainActor.run {
                 guard let self, self.viewGeneration == gen else { return }
                 // Animate small changes only; re-animating thousands of cells would stutter.
@@ -1073,10 +1255,36 @@ final class LibraryStore {
     }
 
     func mergePerson(_ person: Person, into target: Person) async {
-        await InsightsEngine.shared.merge(person.id, into: target.id)
+        let sourceSeeds = Self.coreSeedFaceIDs(for: person)
+        let targetSeeds = Self.coreSeedFaceIDs(for: target)
+        await InsightsEngine.shared.merge(
+            person.id,
+            into: target.id,
+            sourceSeedFaceIDs: sourceSeeds,
+            targetSeedFaceIDs: targetSeeds
+        )
         if selection == .person(person.id) { selection = .person(target.id) }
         if calibratingPersonID == person.id { calibratingPersonID = target.id }
         await applyPeople()
+    }
+
+    private static func coreSeedFaceIDs(for person: Person) -> [String] {
+        guard person.calibration.confirmedFaceIDs.isEmpty else { return [] }
+        let rejected = Set(person.calibration.rejectedFaceIDs)
+        let tightCore = person.members
+            .filter { !rejected.contains($0.faceID) && $0.distance <= 0.36 }
+            .sorted { a, b in
+                if a.distance != b.distance { return a.distance < b.distance }
+                return a.quality > b.quality
+            }
+        let chosen = (tightCore.isEmpty ? person.members.filter { !rejected.contains($0.faceID) } : tightCore)
+            .prefix(6)
+            .map(\.faceID)
+        var ids = Array(chosen)
+        if !rejected.contains(person.id), !ids.contains(person.id) {
+            ids.insert(person.id, at: 0)
+        }
+        return ids
     }
 
     func confirmFace(_ faceID: String, for personID: String) async {
@@ -1205,10 +1413,13 @@ final class LibraryStore {
     private func optimisticallyConfirm(_ faceID: String, for personID: String) {
         peopleGeneration += 1
         guard let idx = people.firstIndex(where: { $0.id == personID }) else { return }
+        var confirmedItemID: String?
         if let doubt = people[idx].doubts.first(where: { $0.faceID == faceID }),
            !people[idx].members.contains(where: { $0.faceID == faceID }) {
+            confirmedItemID = doubt.itemID
             people[idx].members.append(PersonFaceMember(
                 faceID: doubt.faceID, itemID: doubt.itemID, faceRect: doubt.faceRect,
+                frameTime: doubt.frameTime,
                 distance: doubt.distance, quality: 0.4, yaw: 0,
                 isReference: false, isConfirmed: true
             ))
@@ -1217,13 +1428,21 @@ final class LibraryStore {
             }
         } else if let mIdx = people[idx].members.firstIndex(where: { $0.faceID == faceID }) {
             let m = people[idx].members[mIdx]
+            confirmedItemID = m.itemID
             people[idx].members[mIdx] = PersonFaceMember(
                 faceID: m.faceID, itemID: m.itemID, faceRect: m.faceRect,
+                frameTime: m.frameTime,
                 distance: m.distance, quality: m.quality, yaw: m.yaw,
                 isReference: m.isReference, isConfirmed: true
             )
         }
-        people[idx].doubts.removeAll { $0.faceID == faceID }
+        people[idx].doubts.removeAll { doubt in
+            if doubt.faceID == faceID { return true }
+            if let confirmedItemID, doubt.itemID == confirmedItemID {
+                return doubt.frameTime != nil || doubt.distance > 0.25 || !doubt.isCurrentlyInGroup
+            }
+            return false
+        }
         if !people[idx].calibration.confirmedFaceIDs.contains(faceID) {
             people[idx].calibration.confirmedFaceIDs.append(faceID)
         }
@@ -1266,6 +1485,7 @@ final class LibraryStore {
             let m = people[idx].members[mIdx]
             people[idx].members[mIdx] = PersonFaceMember(
                 faceID: m.faceID, itemID: m.itemID, faceRect: m.faceRect,
+                frameTime: m.frameTime,
                 distance: m.distance, quality: m.quality, yaw: m.yaw,
                 isReference: isCurrentlyRef, isConfirmed: m.isConfirmed || isCurrentlyRef
             )
@@ -1401,18 +1621,118 @@ final class LibraryStore {
     func rescanFacesPreservingNames() async {
         insightsTask?.cancel()
         insightsTask = nil
+        insightsStatus = nil
+        faceScanProgress = nil
+        placesScanProgress = nil
+        insightsGeneration += 1
+        let gen = insightsGeneration
         await InsightsEngine.shared.prepareRescanPreservingNames()
         await applyPeople()
+        guard !Task.isCancelled, insightsGeneration == gen else { return }
         await runInsights()
     }
 
     private func scheduleInsights() {
         guard insightsTask == nil, isLoaded else { return }
+        insightsGeneration += 1
+        let gen = insightsGeneration
         insightsTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 4_000_000_000)      // let a sync settle first
-            await self?.runInsights()
-            self?.insightsTask = nil
+            guard !Task.isCancelled, let self, self.insightsGeneration == gen else { return }
+            await self.runInsights()
+            if self.insightsGeneration == gen {
+                self.insightsTask = nil
+            }
         }
+    }
+
+    nonisolated static var scanOnlineVideosOnlyOnCharging: Bool {
+        UserDefaults.standard.object(forKey: "scanOnlineVideosOnlyOnCharging") as? Bool ?? false
+    }
+
+    private func currentOnlineVideoPauseReason() -> OnlineVideoScanPauseReason? {
+        let videoActive = viewerItem?.kind == .video
+            || peekItemID.flatMap { itemsByID[$0] }?.kind == .video
+            || editingItemID.flatMap { itemsByID[$0] }?.kind == .video
+        if videoActive { return .videoPlayback }
+        if Self.scanOnlineVideosOnlyOnCharging && !PowerSourceMonitor.isOnExternalPower() {
+            return .waitingForCharger
+        }
+        return nil
+    }
+
+    func handleOnlineVideoChargingStateChanged() {
+        let reason = currentOnlineVideoPauseReason()
+        if var progress = onlineVideoScanProgress, !progress.isFinished {
+            progress.pauseReason = reason
+            progress.isPaused = (reason != nil)
+            if onlineVideoScanProgress != progress {
+                onlineVideoScanProgress = progress
+            }
+        }
+        if isExtractingOnlineVideoFrame && reason != nil {
+            restartInsights()
+        }
+    }
+
+    func restartInsights() {
+        insightsTask?.cancel()
+        insightsTask = nil
+        isExtractingOnlineVideoFrame = false
+        insightsStatus = nil
+        faceScanProgress = nil
+        placesScanProgress = nil
+        let scanFacesEnabled = UserDefaults.standard.object(forKey: "scanFaces") as? Bool ?? true
+        let scanOnlineVideosSlowly = UserDefaults.standard.object(forKey: "scanOnlineVideosSlowly") as? Bool ?? false
+        if !scanFacesEnabled || !scanOnlineVideosSlowly {
+            onlineVideoScanProgress = nil
+        }
+        guard isLoaded else { return }
+        insightsGeneration += 1
+        let gen = insightsGeneration
+        insightsTask = Task { [weak self] in
+            guard !Task.isCancelled, let self, self.insightsGeneration == gen else { return }
+            await self.runInsights()
+            if self.insightsGeneration == gen {
+                self.insightsTask = nil
+            }
+        }
+    }
+
+    func refreshOnlineVideoScanProgress() async {
+        let scanFacesEnabled = UserDefaults.standard.object(forKey: "scanFaces") as? Bool ?? true
+        let scanOnlineVideosSlowly = UserDefaults.standard.object(forKey: "scanOnlineVideosSlowly") as? Bool ?? false
+        guard scanFacesEnabled && scanOnlineVideosSlowly else {
+            onlineVideoScanProgress = nil
+            return
+        }
+        // Keep the live scanning progress untouched while Pass 2 is actively advancing.
+        if let current = onlineVideoScanProgress, !current.isFinished, insightsTask != nil {
+            return
+        }
+        let accountsByID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let onlineVideos = index.items.filter { item in
+            guard item.kind == .video else { return false }
+            let account = accountsByID[item.accountID]
+            return VideoFrameService.localDownloadedURL(for: item, account: account) == nil
+        }
+        guard !onlineVideos.isEmpty else {
+            onlineVideoScanProgress = nil
+            return
+        }
+        let counts = await InsightsEngine.shared.scanCounts(
+            items: onlineVideos,
+            acceptedScanTags: { ["vo2|\($0.versionTag ?? "")"] }
+        )
+        let isFinished = counts.done >= counts.total && insightsTask == nil
+        let reason = isFinished ? nil : currentOnlineVideoPauseReason()
+        onlineVideoScanProgress = OnlineVideoScanProgress(
+            completed: counts.done,
+            total: counts.total,
+            isPaused: reason != nil,
+            pauseReason: reason,
+            isFinished: isFinished
+        )
     }
 
     func reconcileAfterCalibration() {
@@ -1469,67 +1789,369 @@ final class LibraryStore {
 
     private func applyPlaces() async {
         let cells = await InsightsEngine.shared.placeNames()
+        placeNamesByCell = cells
         var members: [String: Set<String>] = [:]
         for item in index.items {
-            guard PlaceKey.isValid(item.latitude, item.longitude), let lat = item.latitude, let lon = item.longitude,
-                  let name = cells[PlaceKey.cell(lat, lon)], !name.isEmpty else { continue }
-            members[name, default: []].insert(item.id)
+            if let name = Self.resolvedPlaceName(for: item, cells: cells), !name.isEmpty {
+                members[name, default: []].insert(item.id)
+            }
         }
         withAnimation(.fluid) {
             placeMembers = members
             placeGroups = members.map { PlaceGroup(name: $0.key, count: $0.value.count) }
                 .sorted { $0.count != $1.count ? $0.count > $1.count : $0.name < $1.name }
         }
-        if case .place? = selection { refilter() }
+        if case .place? = selection {
+            refilter()
+        } else if !searchText.isEmpty {
+            refilter()
+        }
+    }
+
+    private func enrichLocalMetadata() async -> [MediaItem] {
+        let accountsByID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let candidates: [(item: MediaItem, account: Account)] = index.items.compactMap { item in
+            guard let acct = accountsByID[item.accountID], acct.kind == .local else { return nil }
+            guard (item.metadataVersion ?? 0) < LocalFolderProvider.currentMetadataVersion else { return nil }
+            return (item, acct)
+        }
+        guard !candidates.isEmpty else { return index.items }
+
+        var updatedItems: [MediaItem] = []
+        let chunkSize = 48
+        var idx = 0
+        while idx < candidates.count {
+            if Task.isCancelled { break }
+            let end = min(candidates.count, idx + chunkSize)
+            let slice = Array(candidates[idx..<end])
+            idx = end
+
+            let batch = await Task.detached(priority: .utility) {
+                await withTaskGroup(of: MediaItem?.self) { group in
+                    var nextToSubmit = 0
+                    let maxConcurrent = 6
+                    var results: [MediaItem] = []
+
+                    func enqueueNext() {
+                        guard nextToSubmit < slice.count else { return }
+                        let pair = slice[nextToSubmit]
+                        nextToSubmit += 1
+                        group.addTask {
+                            await LocalFolderProvider.enrichMetadata(for: pair.item, account: pair.account)
+                        }
+                    }
+
+                    for _ in 0..<min(maxConcurrent, slice.count) { enqueueNext() }
+                    for await res in group {
+                        if let res { results.append(res) }
+                        enqueueNext()
+                    }
+                    return results
+                }
+            }.value
+
+            if !batch.isEmpty {
+                updatedItems.append(contentsOf: batch)
+            }
+            await Task.yield()
+        }
+
+        guard !updatedItems.isEmpty else { return index.items }
+        var anyApplied = false
+        for updated in updatedItems {
+            guard !recentlyDeletedIDs.contains(updated.id), itemsByID[updated.id] != nil else { continue }
+            itemsByID[updated.id] = updated
+            anyApplied = true
+        }
+        guard anyApplied else { return index.items }
+
+        indexGeneration += 1
+        let gen = indexGeneration
+        let ignored = self.ignoredFolders
+        let snapshotItems = ignored.isEmpty
+            ? Array(itemsByID.values)
+            : itemsByID.values.filter { item in !ignored.contains { $0.matches(item) } }
+        let names = Dictionary(accounts.map { ($0.id, $0.displayName) }, uniquingKeysWith: { a, _ in a })
+        let newIndex = await Task.detached(priority: .utility) {
+            SnapshotBuilder.buildIndex(items: snapshotItems, accountNames: names)
+        }.value
+
+        guard self.indexGeneration == gen else { return index.items }
+        self.index = newIndex
+        self.counts = newIndex.counts
+        self.smartCounts = newIndex.smart
+        self.albums = newIndex.albums
+        self.liveMap = newIndex.liveMap
+        self.refilter()
+        self.scheduleSave()
+        return newIndex.items
     }
 
     private func runInsights() async {
-        let items = index.items
-        guard !items.isEmpty else { return }
+        guard !index.items.isEmpty else { return }
+        let items = await enrichLocalMetadata()
+        guard !items.isEmpty, !Task.isCancelled else { return }
         let accountsByID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
+        let setStatus: @Sendable (String?) async -> Void = { @MainActor [weak self] status in
+            self?.insightsStatus = status
+        }
+        let refreshPeople: @Sendable () async -> Void = { @MainActor [weak self] in
+            await self?.applyPeople()
+        }
+        let refreshPlaces: @Sendable () async -> Void = { @MainActor [weak self] in
+            await self?.applyPlaces()
+        }
+        let pauseOnlineVideoReason: @Sendable () async -> OnlineVideoScanPauseReason? = { @MainActor [weak self] in
+            guard let self else { return nil }
+            let reason = self.currentOnlineVideoPauseReason()
+            let paused = reason != nil
+            if var current = self.onlineVideoScanProgress, !current.isFinished,
+               current.isPaused != paused || current.pauseReason != reason {
+                current.isPaused = paused
+                current.pauseReason = reason
+                self.onlineVideoScanProgress = current
+            }
+            if paused && self.insightsStatus?.hasPrefix("Scanning online videos") == true {
+                self.insightsStatus = nil
+            }
+            return reason
+        }
+        let setExtractingOnlineVideo: @Sendable (Bool) async -> Void = { @MainActor [weak self] extracting in
+            self?.isExtractingOnlineVideoFrame = extracting
+        }
+        let setOnlineProgress: @Sendable (OnlineVideoScanProgress?) async -> Void = { @MainActor [weak self] value in
+            self?.onlineVideoScanProgress = value
+        }
+        let setFaceProgress: @Sendable (ActivityProgress?) async -> Void = { @MainActor [weak self] value in
+            self?.faceScanProgress = value
+        }
+        let setPlacesProgress: @Sendable (ActivityProgress?) async -> Void = { @MainActor [weak self] value in
+            self?.placesScanProgress = value
+        }
+
         await applyPlaces()                                   // show what is already known right away
-        if UserDefaults.standard.object(forKey: "scanFaces") as? Bool ?? true {
+        let scanFacesEnabled = UserDefaults.standard.object(forKey: "scanFaces") as? Bool ?? true
+        let scanOnlineVideosSlowly = UserDefaults.standard.object(forKey: "scanOnlineVideosSlowly") as? Bool ?? false
+
+        let onlineVideos = (scanFacesEnabled && scanOnlineVideosSlowly)
+            ? items.filter { item in
+                guard item.kind == .video else { return false }
+                let account = accountsByID[item.accountID]
+                return VideoFrameService.localDownloadedURL(for: item, account: account) == nil
+            }
+            : []
+        let initialOnlineDone: Int
+        if scanFacesEnabled && scanOnlineVideosSlowly && !onlineVideos.isEmpty {
+            initialOnlineDone = await InsightsEngine.shared.scanCounts(
+                items: onlineVideos,
+                acceptedScanTags: { ["vo2|\($0.versionTag ?? "")"] }
+            ).done
+            let isFinished = initialOnlineDone >= onlineVideos.count
+            let initialReason = isFinished ? nil : currentOnlineVideoPauseReason()
+            onlineVideoScanProgress = OnlineVideoScanProgress(
+                completed: initialOnlineDone,
+                total: onlineVideos.count,
+                isPaused: initialReason != nil,
+                pauseReason: initialReason,
+                isFinished: isFinished
+            )
+        } else {
+            initialOnlineDone = 0
+            onlineVideoScanProgress = nil
+        }
+
+        async let placesWork: Void = {
+            guard !Task.isCancelled else { return }
+            var seen = Set<String>()
+            var cells: [(key: String, lat: Double, lon: Double)] = []
+            for item in items {
+                guard PlaceKey.isValid(item.latitude, item.longitude), let lat = item.latitude, let lon = item.longitude else { continue }
+                let key = PlaceKey.cell(lat, lon)
+                if seen.insert(key).inserted { cells.append((key, lat, lon)) }
+            }
+            await InsightsEngine.shared.geocode(
+                cells: cells,
+                progress: { done, total in
+                    await setPlacesProgress(ActivityProgress(
+                        id: "places",
+                        label: "Places \(done)/\(total)",
+                        detail: "Scanning places (\(done) of \(total))",
+                        symbol: "mappin.and.ellipse",
+                        fraction: total > 0 ? Double(done) / Double(total) : 0
+                    ))
+                },
+                onUpdate: {
+                    await refreshPlaces()
+                }
+            )
+            await setPlacesProgress(nil)
+            await refreshPlaces()
+        }()
+
+        if scanFacesEnabled {
             await applyPeople()
             await Task.detached(priority: .background) {
                 await InsightsEngine.shared.scanFaces(
                     items: items,
-                    image: { item in
-                        if let account = accountsByID[item.accountID],
-                           account.kind == .local,
-                           let root = account.rootPath {
-                            let url = URL(fileURLWithPath: root).appendingPathComponent(item.remoteID)
-                            let vals = try? url.resourceValues(forKeys: [.fileAllocatedSizeKey, .fileSizeKey])
-                            let allocated = vals?.fileAllocatedSize ?? -1
-                            let size = vals?.fileSize ?? 0
-                            // Read a crisp 960px preview locally without triggering online-only cloud placeholders.
-                            if allocated > 0 || size == 0,
-                               let hi = ImageDecoding.downsampledCG(url: url, maxPixel: 960) {
-                                return hi
-                            }
+                    batchSize: 4,
+                    interItemDelayNs: 0,
+                    acceptedScanTags: { item in
+                        let base = item.versionTag ?? ""
+                        guard item.kind == .video else { return [base] }
+                        let account = accountsByID[item.accountID]
+                        if VideoFrameService.localDownloadedURL(for: item, account: account) != nil {
+                            return ["v2|\(base)"]
                         }
-                        let img = await ThumbnailService.shared.image(for: item, account: accountsByID[item.accountID])
-                        return img?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                        return ["vt2|\(base)", "vo2|\(base)"]
+                    },
+                    frames: { item in
+                        let account = accountsByID[item.accountID]
+                        let base = item.versionTag ?? ""
+                        switch item.kind {
+                        case .photo:
+                            if let url = VideoFrameService.localDownloadedURL(for: item, account: account),
+                               let hi = ImageDecoding.downsampledCG(url: url, maxPixel: 960) {
+                                return .loaded(frames: [ScannedMediaFrame(image: hi, frameTime: nil)], scanTag: base)
+                            }
+                            if let img = await ThumbnailService.shared.image(for: item, account: account),
+                               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                                return .loaded(frames: [ScannedMediaFrame(image: cg, frameTime: nil)], scanTag: base)
+                            }
+                            return .unavailable
+
+                        case .video:
+                            if let url = VideoFrameService.localDownloadedURL(for: item, account: account) {
+                                let scanTag = "v2|\(base)"
+                                let extracted = await VideoFrameService.extractScanFrames(url: url, maxPixel: 960)
+                                if !extracted.isEmpty {
+                                    return .loaded(
+                                        frames: extracted.map { ScannedMediaFrame(image: $0.image, frameTime: $0.frameTime) },
+                                        scanTag: scanTag
+                                    )
+                                }
+                                if let img = await ThumbnailService.shared.image(for: item, account: account, maxPixel: 960),
+                                   let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                                    return .loaded(frames: [ScannedMediaFrame(image: cg, frameTime: nil)], scanTag: scanTag)
+                                }
+                                return .unavailable
+                            }
+                            let scanTag = "vt2|\(base)"
+                            if let img = await ThumbnailService.shared.image(for: item, account: account, maxPixel: 960),
+                               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                                return .loaded(frames: [ScannedMediaFrame(image: cg, frameTime: nil)], scanTag: scanTag)
+                            }
+                            return .unavailable
+                        }
                     },
                     progress: { done, total in
-                        await MainActor.run { [weak self] in self?.insightsStatus = "Scanning faces \(done)/\(total)" }
+                        await setStatus("Scanning faces \(done)/\(total)")
+                        await setFaceProgress(ActivityProgress(
+                            id: "faces",
+                            label: "Faces \(done)/\(total)",
+                            detail: "Scanning faces (\(done) of \(total))",
+                            symbol: "person.crop.rectangle",
+                            fraction: total > 0 ? Double(done) / Double(total) : 0
+                        ))
                     })
             }.value
             insightsStatus = nil
+            faceScanProgress = nil
             await applyPeople()
         }
 
-        var seen = Set<String>()
-        var cells: [(key: String, lat: Double, lon: Double)] = []
-        for item in items {
-            guard PlaceKey.isValid(item.latitude, item.longitude), let lat = item.latitude, let lon = item.longitude else { continue }
-            let key = PlaceKey.cell(lat, lon)
-            if seen.insert(key).inserted { cells.append((key, lat, lon)) }
+        if scanFacesEnabled && scanOnlineVideosSlowly && !Task.isCancelled {
+            if !onlineVideos.isEmpty {
+                let onlineTotal = onlineVideos.count
+                await Task.detached(priority: .background) {
+                    await InsightsEngine.shared.scanFaces(
+                        items: onlineVideos,
+                        batchSize: 1,
+                        interItemDelayNs: 4_000_000_000,
+                        pauseWhile: {
+                            await pauseOnlineVideoReason() != nil
+                        },
+                        onFacesKept: { item, keptFaces, loadedFrames in
+                            var cachedTimes: [Double] = []
+                            for face in keptFaces {
+                                guard let ft = face.frameTime else { continue }
+                                if cachedTimes.contains(where: { abs($0 - ft) < 0.05 }) { continue }
+                                if let match = loadedFrames.first(where: { frame in
+                                    guard let candidateTime = frame.frameTime else { return false }
+                                    return abs(candidateTime - ft) < 0.05
+                                }) {
+                                    cachedTimes.append(ft)
+                                    await VideoFrameService.shared.cacheFrame(
+                                        match.image,
+                                        for: item,
+                                        frameTime: ft,
+                                        maxPixel: 960
+                                    )
+                                }
+                            }
+                        },
+                        acceptedScanTags: { item in
+                            let base = item.versionTag ?? ""
+                            return ["vo2|\(base)"]
+                        },
+                        frames: { item in
+                            let account = accountsByID[item.accountID]
+                            let base = item.versionTag ?? ""
+                            let scanTag = "vo2|\(base)"
+                            await setExtractingOnlineVideo(true)
+                            let extracted = await VideoFrameService.extractOnlineScanFrames(
+                                item: item,
+                                account: account,
+                                maxFrames: 4,
+                                maxPixel: 960,
+                                timeoutSeconds: 22
+                            )
+                            await setExtractingOnlineVideo(false)
+                            if let extracted, !extracted.isEmpty {
+                                return .loaded(
+                                    frames: extracted.map { ScannedMediaFrame(image: $0.image, frameTime: $0.frameTime) },
+                                    scanTag: scanTag
+                                )
+                            }
+                            return .unavailable
+                        },
+                        progress: { done, _ in
+                            let overallDone = min(onlineTotal, initialOnlineDone + done)
+                            let reason = await pauseOnlineVideoReason()
+                            await setOnlineProgress(OnlineVideoScanProgress(
+                                completed: overallDone,
+                                total: onlineTotal,
+                                isPaused: reason != nil,
+                                pauseReason: reason,
+                                isFinished: false
+                            ))
+                            await setStatus(reason == nil ? "Scanning online videos \(overallDone)/\(onlineTotal)" : nil)
+                            if done > 0 && (done % 5 == 0 || overallDone == onlineTotal) {
+                                await refreshPeople()
+                            }
+                        }
+                    )
+                }.value
+                isExtractingOnlineVideoFrame = false
+                insightsStatus = nil
+                if !Task.isCancelled {
+                    let finalCounts = await InsightsEngine.shared.scanCounts(
+                        items: onlineVideos,
+                        acceptedScanTags: { ["vo2|\($0.versionTag ?? "")"] }
+                    )
+                    onlineVideoScanProgress = OnlineVideoScanProgress(
+                        completed: finalCounts.done,
+                        total: finalCounts.total,
+                        isPaused: false,
+                        pauseReason: nil,
+                        isFinished: true
+                    )
+                }
+                await applyPeople()
+            }
         }
-        await InsightsEngine.shared.geocode(cells: cells) { [weak self] in
-            await MainActor.run { Task { await self?.applyPlaces() } }
-        }
-        await applyPlaces()
+
+        await placesWork
     }
 
     // MARK: Duplicates
@@ -1698,7 +2320,7 @@ final class LibraryStore {
                     case .photo: if counts.photos > 0 { counts.photos -= 1 }
                     case .video: if counts.videos > 0 { counts.videos -= 1 }
                     }
-                    if goneItem.latitude != nil, counts.located > 0 { counts.located -= 1 }
+                    if PlaceKey.isValid(goneItem.latitude, goneItem.longitude), counts.located > 0 { counts.located -= 1 }
                 }
                 favorites.remove(id)
                 selectedIDs.remove(id)

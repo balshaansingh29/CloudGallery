@@ -18,6 +18,7 @@ struct ContentView: View {
 
     var body: some View {
         @Bindable var store = store
+        let hideGalleryToolbar = store.viewerItem != nil || store.editingItem != nil
 
         NavigationSplitView {
             SidebarView()
@@ -29,7 +30,9 @@ struct ContentView: View {
                 GalleryGridView()
             }
         }
-        .searchable(text: $store.searchText, placement: .toolbar, prompt: "Search — try type:video or year:2024")
+        .seamlessWindowToolbar()
+        .windowToolbarVisible(!hideGalleryToolbar)
+        .searchable(text: $store.searchText, placement: .toolbar, prompt: "Search — try type:video, camera:iphone, or place:tokyo")
         .searchSuggestions {
             if store.searchText.isEmpty || !store.searchText.contains(" ") {
                 ForEach(SearchQuery.suggestions.filter {
@@ -43,7 +46,8 @@ struct ContentView: View {
             }
         }
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
+            if !hideGalleryToolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
                 if updater.availableRelease != nil || updater.state.isBusy {
                     Button {
                         updater.showUpdateSheet = true
@@ -95,6 +99,7 @@ struct ContentView: View {
                 }
                 .help("Sync all sources")
                 .disabled(store.accounts.isEmpty || store.isSyncing)
+                }
             }
         }
         .sheet(isPresented: $store.showDuplicates) {
@@ -247,6 +252,50 @@ struct SidebarView: View {
     @Environment(LibraryStore.self) private var store
     @Environment(\.openSettings) private var openSettings
     @State private var hoveringSettings = false
+    @State private var processesExpanded = false
+    @State private var updater = AppUpdater.shared
+    @State private var cacheStatus = CacheStatus.shared
+
+    private var activeProcesses: [ActivityProgress] {
+        var list = store.sidebarProcesses
+        switch updater.state {
+        case .downloading(let release, let fraction):
+            list.append(ActivityProgress(
+                id: "update",
+                label: "Update \(Int((fraction * 100).rounded()))%",
+                detail: "Downloading \(release.assetName)…",
+                symbol: "arrow.down.circle",
+                fraction: fraction
+            ))
+        case .checking:
+            list.append(ActivityProgress(
+                id: "update",
+                label: "Updates…",
+                detail: "Checking for updates…",
+                symbol: "arrow.down.circle",
+                fraction: nil
+            ))
+        case .verifying:
+            list.append(ActivityProgress(
+                id: "update",
+                label: "Verifying…",
+                detail: "Verifying update package…",
+                symbol: "checkmark.shield",
+                fraction: nil
+            ))
+        case .installing:
+            list.append(ActivityProgress(
+                id: "update",
+                label: "Installing…",
+                detail: "Installing Cloud Gallery update…",
+                symbol: "arrow.down.circle",
+                fraction: nil
+            ))
+        default:
+            break
+        }
+        return list
+    }
 
     var body: some View {
         @Bindable var store = store
@@ -343,8 +392,8 @@ struct SidebarView: View {
                 }
             }
 
-            if !store.placeGroups.isEmpty {
-                Section("Places") {
+            if !store.placeGroups.isEmpty || store.placesScanProgress != nil {
+                Section {
                     ForEach(store.placeGroups.prefix(store.showAllPlaces ? 200 : 6)) { place in
                         Label(place.name, systemImage: "mappin.and.ellipse")
                             .lineLimit(1)
@@ -357,6 +406,15 @@ struct SidebarView: View {
                             withAnimation(.fluid) { store.showAllPlaces.toggle() }
                         }
                         .buttonStyle(.plain).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Text("Places")
+                        Spacer()
+                        if let places = store.placesScanProgress {
+                            Text(places.label).font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                            MinimalLoader(size: 10, lineWidth: 1.3)
+                        }
                     }
                 }
             }
@@ -408,38 +466,318 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .softTopScrollEdge()
         .safeAreaInset(edge: .bottom, spacing: 0) {
+            let processes = activeProcesses
+            let hasActivity = !processes.isEmpty
             VStack(spacing: 0) {
-                Divider().opacity(0.5)
-                Button {
-                    openSettings()
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "gearshape")
-                            .font(.body)
-                        Text("Settings")
-                            .font(.callout.weight(.medium))
-                        Spacer()
-                        Text("⌘,")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                    }
-                    .foregroundStyle(hoveringSettings ? .primary : .secondary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.primary.opacity(hoveringSettings ? 0.08 : 0))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                if let alert = cacheStatus.limitAlert {
+                    CacheLimitBanner(
+                        alert: alert,
+                        onAddExtra: { Task { await CacheManager.grantExtraLimitMB(alert.recommendedExtraMB) } },
+                        onOpenSettings: { openSettings() },
+                        onDismiss: { Task { await CacheManager.dismissLimitAlert() } }
                     )
-                    .contentShape(Rectangle())
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                .buttonStyle(.plain)
-                .onHover { hoveringSettings = $0 }
-                .help("Open Settings (⌘,)")
+                if processesExpanded && processes.count >= 2 {
+                    ExpandedProcessesCard(processes: processes) {
+                        withAnimation(.fluid) { processesExpanded = false }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                Divider().opacity(0.5)
+                HStack(spacing: 6) {
+                    Button {
+                        openSettings()
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "gearshape")
+                                .font(.body)
+                            Text("Settings")
+                                .font(.callout.weight(.medium))
+                                .lineLimit(1)
+                            if !hasActivity {
+                                Spacer(minLength: 4)
+                                Text("⌘,")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .foregroundStyle(hoveringSettings ? .primary : .secondary)
+                        .padding(.horizontal, hasActivity ? 10 : 14)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: hasActivity ? nil : .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.primary.opacity(hoveringSettings ? 0.08 : 0))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hoveringSettings = $0 }
+                    .help("Open Settings (⌘,)")
+
+                    if processes.count == 1, let progress = processes.first {
+                        Spacer(minLength: 2)
+                        SidebarProgressView(progress: progress)
+                            .padding(.trailing, 10)
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    } else if processes.count >= 2 {
+                        Spacer(minLength: 2)
+                        ExpandableCircularProcessesButton(
+                            processes: processes,
+                            isExpanded: $processesExpanded
+                        )
+                        .padding(.trailing, 10)
+                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    }
+                }
+                .animation(.fluid, value: processes)
+            }
+            .animation(.fluid, value: cacheStatus.limitAlert)
+            .animation(.fluid, value: processesExpanded)
+            .onChange(of: processes.count) { _, count in
+                if count < 2 && processesExpanded {
+                    processesExpanded = false
+                }
             }
         }
+    }
+}
+
+private struct CacheLimitBanner: View {
+    let alert: CacheLimitAlert
+    let onAddExtra: () -> Void
+    let onOpenSettings: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "externaldrive.badge.exclamationmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cache limit reached")
+                        .font(.caption.weight(.semibold))
+                    Text("Using \(ByteCountFormatter.string(fromByteCount: alert.currentBytes, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: alert.limitBytes, countStyle: .file)). Allow extra cache space?")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 2)
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss for now")
+            }
+
+            HStack(spacing: 6) {
+                Button("+\(alert.recommendedExtraMB) MB") {
+                    onAddExtra()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+
+                Button("Settings") {
+                    onOpenSettings()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Spacer()
+            }
+        }
+        .padding(9)
+        .glassSurface(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+        )
+    }
+}
+
+private struct SidebarProgressView: View {
+    let progress: ActivityProgress
+    @State private var accent = SystemAccent.shared
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 3) {
+            HStack(spacing: 5) {
+                if progress.fraction == nil {
+                    MinimalLoader(size: 10, lineWidth: 1.4)
+                }
+                Text(progress.label)
+                    .font(.caption2.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            if let fraction = progress.fraction {
+                Capsule()
+                    .fill(Color.primary.opacity(0.14))
+                    .frame(width: 72, height: 3)
+                    .overlay(alignment: .leading) {
+                        GeometryReader { geo in
+                            let clamped = min(max(fraction, fraction > 0 ? 0.06 : 0.0), 1.0)
+                            Capsule()
+                                .fill(accent.color)
+                                .frame(width: geo.size.width * clamped)
+                        }
+                    }
+                    .animation(.easeOut(duration: 0.2), value: fraction)
+            }
+        }
+        .help(progress.detail)
+    }
+}
+
+private struct ExpandableCircularProcessesButton: View {
+    let processes: [ActivityProgress]
+    @Binding var isExpanded: Bool
+    @State private var accent = SystemAccent.shared
+    @State private var hovering = false
+
+    private var averageFraction: Double? {
+        let fractions = processes.compactMap(\.fraction)
+        guard !fractions.isEmpty else { return nil }
+        return fractions.reduce(0, +) / Double(fractions.count)
+    }
+
+    var body: some View {
+        Button {
+            withAnimation(.fluid) { isExpanded.toggle() }
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(Color.primary.opacity(isExpanded ? 0.14 : (hovering ? 0.08 : 0.04)))
+
+                Circle()
+                    .stroke(Color.primary.opacity(0.16), lineWidth: 2.2)
+                    .padding(2)
+
+                if let avg = averageFraction {
+                    let clamped = min(max(avg, avg > 0 ? 0.08 : 0.04), 1.0)
+                    Circle()
+                        .trim(from: 0, to: clamped)
+                        .stroke(accent.color, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .padding(2)
+                        .animation(.easeOut(duration: 0.2), value: avg)
+                } else {
+                    TimelineView(.animation) { context in
+                        let t = context.date.timeIntervalSinceReferenceDate
+                        let sweep = 0.22 + 0.42 * (0.5 + 0.5 * sin(t * 2.4))
+                        Circle()
+                            .trim(from: 0, to: sweep)
+                            .stroke(accent.color, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                            .rotationEffect(.degrees(t * 240))
+                            .padding(2)
+                    }
+                }
+
+                Text("\(processes.count)")
+                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                    .foregroundStyle(isExpanded ? accent.color : .primary)
+            }
+            .frame(width: 26, height: 26)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("\(processes.count) active processes — click to \(isExpanded ? "hide" : "show")")
+        .accessibilityLabel("\(processes.count) active processes")
+    }
+}
+
+private struct ExpandedProcessesCard: View {
+    let processes: [ActivityProgress]
+    let onCollapse: () -> Void
+    @State private var accent = SystemAccent.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text("Active Processes (\(processes.count))")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer()
+                Button(action: onCollapse) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .padding(3)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Collapse")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(processes) { process in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Image(systemName: process.symbol)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 13)
+                            Text(process.label)
+                                .font(.caption2.weight(.medium))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 4)
+                            if let fraction = process.fraction {
+                                Text("\(Int((fraction * 100).rounded()))%")
+                                    .font(.caption2)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                MinimalLoader(size: 10, lineWidth: 1.3)
+                            }
+                        }
+                        if let fraction = process.fraction {
+                            Capsule()
+                                .fill(Color.primary.opacity(0.14))
+                                .frame(height: 3)
+                                .overlay(alignment: .leading) {
+                                    GeometryReader { geo in
+                                        let clamped = min(max(fraction, fraction > 0 ? 0.05 : 0.0), 1.0)
+                                        Capsule()
+                                            .fill(accent.color)
+                                            .frame(width: geo.size.width * clamped)
+                                    }
+                                }
+                                .animation(.easeOut(duration: 0.2), value: fraction)
+                        }
+                    }
+                    .help(process.detail)
+                }
+            }
+        }
+        .padding(9)
+        .glassSurface(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+        )
     }
 }
 

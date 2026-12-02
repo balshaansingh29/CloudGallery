@@ -35,6 +35,7 @@ struct PlacesMapView: View {
                 }
             }
         }
+        .softTopScrollEdge()
         .task(id: ClusterKey(count: store.flat.count, span: (spanDegrees * 8).rounded())) {
             let items = located
             let span = spanDegrees

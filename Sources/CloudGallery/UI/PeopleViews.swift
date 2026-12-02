@@ -20,16 +20,25 @@ private final class FaceCropCache: @unchecked Sendable {
     }
 }
 
-/// Cropped face preview from an item's thumbnail using normalized Vision coordinates (bottom-left origin).
+private func formatVideoTimestamp(_ seconds: Double) -> String {
+    let total = max(0, Int(seconds.rounded()))
+    let mins = total / 60
+    let secs = total % 60
+    return String(format: "%d:%02d", mins, secs)
+}
+
+/// Cropped face preview from an item's thumbnail or video frame using normalized Vision coordinates (bottom-left origin).
 /// Uses an in-memory crop cache and off-main CGImage cropping so grids scroll cleanly at full frame rate.
 struct FaceCropImage: View {
     let itemID: String
     let faceRect: CGRect
+    var frameTime: Double? = nil
     @Environment(LibraryStore.self) private var store
     @State private var image: NSImage?
 
     private var cacheKey: String {
-        "\(itemID)|\(Int((faceRect.origin.x * 1000).rounded()))|\(Int((faceRect.origin.y * 1000).rounded()))|\(Int((faceRect.width * 1000).rounded()))"
+        let timePart = frameTime.map { "|t\(Int(($0 * 100).rounded()))" } ?? ""
+        return "\(itemID)\(timePart)|\(Int((faceRect.origin.x * 1000).rounded()))|\(Int((faceRect.origin.y * 1000).rounded()))|\(Int((faceRect.width * 1000).rounded()))"
     }
 
     var body: some View {
@@ -58,7 +67,7 @@ struct FaceCropImage: View {
         }
         guard let item = store.item(withID: itemID) else { return }
         let account = store.account(for: item)
-        guard let ns = await ThumbnailService.shared.image(for: item, account: account) else { return }
+        guard let ns = await VideoFrameService.shared.image(for: item, account: account, frameTime: frameTime) else { return }
         if Task.isCancelled { return }
         let rect = faceRect
         let cropped: NSImage? = await Task.detached(priority: .userInitiated) {
@@ -80,16 +89,23 @@ struct FaceCropImage: View {
     }
 }
 
-/// Photo preview with optional face highlight box and smooth full-resolution upgrade + zoom support.
+/// Photo or video-frame preview with optional face highlight box and smooth full-resolution upgrade + zoom support.
 private struct ContextPhotoThumbnail: View {
     let itemID: String
     let highlightRect: CGRect?
+    var frameTime: Double? = nil
     var preferHighRes: Bool = false
     var zoomedToHighlight: Bool = false
     @Environment(LibraryStore.self) private var store
     @State private var image: NSImage?
 
+    private var taskKey: String {
+        let timePart = frameTime.map { String(Int(($0 * 100).rounded())) } ?? ""
+        return "\(itemID)|\(preferHighRes)|\(timePart)"
+    }
+
     var body: some View {
+        let item = store.item(withID: itemID)
         GeometryReader { geo in
             ZStack {
                 Rectangle().fill(.black.opacity(0.86))
@@ -130,19 +146,51 @@ private struct ContextPhotoThumbnail: View {
                 } else {
                     MinimalLoader(size: 20, color: .white.opacity(0.75))
                 }
+
+                if item?.kind == .video {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            HStack(spacing: 4) {
+                                Image(systemName: "video.fill")
+                                if let frameTime {
+                                    Text(formatVideoTimestamp(frameTime))
+                                        .monospacedDigit()
+                                }
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(.black.opacity(0.65), in: Capsule())
+                            Spacer()
+                        }
+                    }
+                    .padding(8)
+                    .allowsHitTesting(false)
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
-        .task(id: "\(itemID)|\(preferHighRes)") {
+        .task(id: taskKey) {
             guard let item = store.item(withID: itemID) else { return }
             let account = store.account(for: item)
-            if image == nil {
-                image = await ThumbnailService.shared.image(for: item, account: account)
-            }
-            if preferHighRes, item.kind == .photo, let account,
-               let full = try? await MediaLoader.shared.image(for: item, account: account, maxPixel: 1800),
-               !Task.isCancelled {
-                image = full
+            if frameTime != nil {
+                image = await VideoFrameService.shared.image(
+                    for: item,
+                    account: account,
+                    frameTime: frameTime,
+                    maxPixel: preferHighRes ? 1600 : 960
+                )
+            } else {
+                if image == nil {
+                    image = await ThumbnailService.shared.image(for: item, account: account)
+                }
+                if preferHighRes, item.kind == .photo, let account,
+                   let full = try? await MediaLoader.shared.image(for: item, account: account, maxPixel: 1800),
+                   !Task.isCancelled {
+                    image = full
+                }
             }
         }
     }
@@ -150,13 +198,13 @@ private struct ContextPhotoThumbnail: View {
 
 // MARK: - Sidebar Avatar & Row
 
-/// Round face thumbnail cropped from the person's best photo.
+/// Round face thumbnail cropped from the person's best photo or video frame.
 struct PersonAvatar: View {
     let person: Person
     var size: CGFloat = 26
 
     var body: some View {
-        FaceCropImage(itemID: person.repItemID, faceRect: person.repRect)
+        FaceCropImage(itemID: person.repItemID, faceRect: person.repRect, frameTime: person.repFrameTime)
             .frame(width: size, height: size)
             .clipShape(Circle())
     }
@@ -191,7 +239,7 @@ struct PersonRow: View {
                     .background(Color.orange.opacity(0.15), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("\(person.doubtCount) uncertain photo\(person.doubtCount == 1 ? "" : "s") — click to review")
+                .help("\(person.doubtCount) uncertain item\(person.doubtCount == 1 ? "" : "s") — click to review")
             }
         }
         .badge(person.itemIDs.count)
@@ -230,9 +278,11 @@ struct PersonRow: View {
 struct PersonHeaderBanner: View {
     let person: Person
     @Environment(LibraryStore.self) private var store
+    @State private var showMergeSheet = false
 
     private var name: String { store.displayName(person) }
     private var confirmedCount: Int { person.members.filter(\.isConfirmed).count }
+    private var hasOtherPeople: Bool { store.people.contains { $0.id != person.id } }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -261,7 +311,7 @@ struct PersonHeaderBanner: View {
                         }
                     }
 
-                    Text("\(person.itemIDs.count) photos • \(confirmedCount) confirmed • \(person.calibration.referenceFaceIDs.count) reference anchors")
+                    Text("\(person.itemIDs.count) items • \(confirmedCount) confirmed • \(person.calibration.referenceFaceIDs.count)/8 reference anchors")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -279,6 +329,16 @@ struct PersonHeaderBanner: View {
                     Button("Rename…") { store.promptRename(person) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+
+                    Button {
+                        showMergeSheet = true
+                    } label: {
+                        Label("Merge…", systemImage: "arrow.triangle.merge")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!hasOtherPeople)
+                    .help("Merge \(name) with another person")
 
                     Button {
                         store.openCalibration(for: person, startAtDoubts: false)
@@ -333,6 +393,214 @@ struct PersonHeaderBanner: View {
         .glassSurface(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .padding(.horizontal, 10)
         .padding(.top, 8)
+        .sheet(isPresented: $showMergeSheet) {
+            MergePersonSheet(person: person)
+                .environment(store)
+        }
+    }
+}
+
+private struct MergePersonSheet: View {
+    let person: Person
+    @Environment(LibraryStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    enum Direction: String, CaseIterable, Identifiable {
+        case pullIntoCurrent
+        case mergeCurrentIntoOther
+        var id: String { rawValue }
+    }
+
+    @State private var direction: Direction
+    @State private var query = ""
+    @State private var selectedOtherID: String?
+    @State private var isMerging = false
+    @State private var accent = SystemAccent.shared
+
+    init(person: Person) {
+        self.person = person
+        _direction = State(initialValue: person.name != nil ? .pullIntoCurrent : .mergeCurrentIntoOther)
+    }
+
+    private var currentName: String { store.displayName(person) }
+
+    private var candidates: [Person] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return store.people.filter { other in
+            guard other.id != person.id else { return false }
+            guard !trimmed.isEmpty else { return true }
+            return store.displayName(other).localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
+    private var selectedOther: Person? {
+        guard let selectedOtherID else { return nil }
+        return store.people.first(where: { $0.id == selectedOtherID && $0.id != person.id })
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                PersonAvatar(person: person, size: 38)
+                    .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Merge People")
+                        .font(.headline)
+                    Text("Combine \(currentName) (\(person.itemIDs.count) items) with another person.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Close")
+            }
+            .padding(16)
+
+            Divider()
+
+            VStack(spacing: 10) {
+                Picker("Merge direction", selection: $direction) {
+                    Text("Add selected into \(currentName)").tag(Direction.pullIntoCurrent)
+                    Text("Move \(currentName) into selected").tag(Direction.mergeCurrentIntoOther)
+                }
+                .pickerStyle(.segmented)
+
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("Filter people…", text: $query)
+                        .textFieldStyle(.plain)
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            if candidates.isEmpty {
+                ContentUnavailableView(
+                    query.isEmpty ? "No Other People" : "No Matching People",
+                    systemImage: "person.2.slash",
+                    description: Text(query.isEmpty
+                        ? "Another detected person is needed to merge."
+                        : "Try a different filter.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(candidates) { other in
+                            let isSelected = selectedOther?.id == other.id
+                            Button {
+                                selectedOtherID = other.id
+                            } label: {
+                                HStack(spacing: 10) {
+                                    PersonAvatar(person: other, size: 34)
+                                        .overlay(Circle().stroke(Color.primary.opacity(0.10), lineWidth: 1))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(store.displayName(other))
+                                                .font(.callout.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            if other.calibration.isCalibrated {
+                                                Image(systemName: "checkmark.seal.fill")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.green)
+                                            }
+                                        }
+                                        Text("\(other.itemIDs.count) items")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if isSelected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(accent.color)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(
+                                    isSelected ? accent.color.opacity(0.14) : Color.primary.opacity(0.04),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .stroke(isSelected ? accent.color : Color.clear, lineWidth: 1.5)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+
+            Divider()
+
+            HStack {
+                if let other = selectedOther {
+                    let otherName = store.displayName(other)
+                    let sourceName = direction == .pullIntoCurrent ? otherName : currentName
+                    let targetName = direction == .pullIntoCurrent ? currentName : otherName
+                    Text("All items & confirmations from **\(sourceName)** will merge into **\(targetName)**.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                } else {
+                    Text("Select a person above to merge.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+
+                Button {
+                    guard let other = selectedOther, !isMerging else { return }
+                    isMerging = true
+                    let source = direction == .pullIntoCurrent ? other : person
+                    let target = direction == .pullIntoCurrent ? person : other
+                    Task {
+                        await store.mergePerson(source, into: target)
+                        dismiss()
+                    }
+                } label: {
+                    if isMerging {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Merge", systemImage: "arrow.triangle.merge")
+                    }
+                }
+                .prominentGlassButton()
+                .disabled(selectedOther == nil || isMerging)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 480, height: 500)
     }
 }
 
@@ -639,7 +907,7 @@ struct PersonCalibrationSheet: View {
                 }
 
                 HStack(spacing: 8) {
-                    Text("\(person.itemIDs.count) photos")
+                    Text("\(person.itemIDs.count) items")
                     Text("•").foregroundStyle(.tertiary)
                     Text("\(person.calibration.confirmedFaceIDs.count) confirmed")
                     Text("•").foregroundStyle(.tertiary)
@@ -818,6 +1086,7 @@ struct PersonCalibrationSheet: View {
                             ContextPhotoThumbnail(
                                 itemID: doubt.itemID,
                                 highlightRect: inlineShowBox ? doubt.faceRect : nil,
+                                frameTime: doubt.frameTime,
                                 preferHighRes: true,
                                 zoomedToHighlight: inlineZoomed
                             )
@@ -865,7 +1134,8 @@ struct PersonCalibrationSheet: View {
                                             faceID: doubt.faceID,
                                             itemID: doubt.itemID,
                                             faceRect: doubt.faceRect,
-                                            title: item?.name ?? "Photo",
+                                            frameTime: doubt.frameTime,
+                                            title: item?.name ?? "Item",
                                             subtitle: "\(Int((doubt.confidence * 100).rounded()))% match — \(doubt.reason)",
                                             mode: .doubt(doubt)
                                         )
@@ -885,7 +1155,7 @@ struct PersonCalibrationSheet: View {
                     } else {
                         HStack(spacing: 16) {
                             VStack(spacing: 6) {
-                                FaceCropImage(itemID: doubt.itemID, faceRect: doubt.faceRect)
+                                FaceCropImage(itemID: doubt.itemID, faceRect: doubt.faceRect, frameTime: doubt.frameTime)
                                     .frame(width: 220, height: 220)
                                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                                     .overlay(
@@ -899,7 +1169,7 @@ struct PersonCalibrationSheet: View {
 
                             VStack(spacing: 6) {
                                 ZStack(alignment: .bottomTrailing) {
-                                    ContextPhotoThumbnail(itemID: doubt.itemID, highlightRect: doubt.faceRect, preferHighRes: true)
+                                    ContextPhotoThumbnail(itemID: doubt.itemID, highlightRect: doubt.faceRect, frameTime: doubt.frameTime, preferHighRes: true)
                                         .frame(maxWidth: .infinity, maxHeight: 220)
                                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                                         .overlay(
@@ -922,7 +1192,8 @@ struct PersonCalibrationSheet: View {
                                             faceID: doubt.faceID,
                                             itemID: doubt.itemID,
                                             faceRect: doubt.faceRect,
-                                            title: item?.name ?? "Photo",
+                                            frameTime: doubt.frameTime,
+                                            title: item?.name ?? "Item",
                                             subtitle: "\(Int((doubt.confidence * 100).rounded()))% match — \(doubt.reason)",
                                             mode: .doubt(doubt)
                                         )
@@ -931,11 +1202,16 @@ struct PersonCalibrationSheet: View {
                                 .help("Click to view full image & all detected people")
 
                                 HStack {
-                                    Text(item?.name ?? "Photo")
+                                    Text(item?.name ?? "Item")
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                     if let date = item?.date {
                                         Text("• \(date.formatted(date: .abbreviated, time: .omitted))")
+                                    }
+                                    if let ft = doubt.frameTime {
+                                        Text("• Video \(formatVideoTimestamp(ft))")
+                                    } else if item?.kind == .video {
+                                        Text("• Video")
                                     }
                                 }
                                 .font(.caption)
@@ -1157,7 +1433,8 @@ struct PersonCalibrationSheet: View {
                                             faceID: member.faceID,
                                             itemID: member.itemID,
                                             faceRect: member.faceRect,
-                                            title: item?.name ?? "Photo",
+                                            frameTime: member.frameTime,
+                                            title: item?.name ?? "Item",
                                             subtitle: member.isReference ? "Reference Anchor" : (member.isConfirmed ? "Confirmed Match" : "Auto-Matched"),
                                             mode: .member(member)
                                         )
@@ -1240,10 +1517,10 @@ struct PersonCalibrationSheet: View {
                         statTile("Confirmed", "\(person.calibration.confirmedFaceIDs.count)", .green)
                         statTile("Rejected", "\(person.calibration.rejectedFaceIDs.count)", .orange)
                         statTile("Anchors", "\(person.calibration.referenceFaceIDs.count)/8", .yellow)
-                        statTile("Max Prototypes", "\(min(16, max(1, person.calibration.confirmedFaceIDs.count)))", accent.color)
+                        statTile("Max Prototypes", "\(min(24, max(1, person.calibration.confirmedFaceIDs.count)))", accent.color)
                     }
 
-                    Text("Every confirmation, rejection, and reference star refines the discriminative face center, preserves diverse poses (up to 16 prototypes), tunes the match boundary, and updates the shared Fisher recognition metric.")
+                    Text("Every confirmation, rejection, and reference star refines the discriminative face center, preserves diverse poses (up to 24 prototypes plus 96 recent confirmed anchors), tunes the match boundary, and updates the shared Fisher recognition metric.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1340,6 +1617,8 @@ struct PersonCalibrationSheet: View {
             previewCounts = (matched: p.itemIDs.count, doubt: p.doubtCount)
         }
         previewTask = Task {
+            try? await Task.sleep(nanoseconds: 16_000_000)
+            guard !Task.isCancelled else { return }
             let counts = await InsightsEngine.shared.previewCalibration(
                 personID: personID,
                 sensitivity: sens,
@@ -1363,11 +1642,16 @@ private struct MemberFaceTile: View {
     let onInspectFull: () -> Void
     let onOpenInViewer: () -> Void
 
+    @Environment(LibraryStore.self) private var store
     @State private var hovering = false
+
+    private var isVideo: Bool {
+        store.item(withID: member.itemID)?.kind == .video
+    }
 
     var body: some View {
         ZStack {
-            FaceCropImage(itemID: member.itemID, faceRect: member.faceRect)
+            FaceCropImage(itemID: member.itemID, faceRect: member.faceRect, frameTime: member.frameTime)
                 .frame(width: 112, height: 112)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
@@ -1380,7 +1664,7 @@ private struct MemberFaceTile: View {
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .onTapGesture { onInspectFull() }
 
-            if hovering || member.isReference {
+            if hovering || member.isReference || isVideo {
                 VStack {
                     HStack {
                         if hovering || member.isReference {
@@ -1393,6 +1677,13 @@ private struct MemberFaceTile: View {
                             }
                             .buttonStyle(.plain)
                             .help(member.isReference ? "Remove Reference Star" : "Use as Reference Anchor")
+                        } else if isVideo {
+                            Image(systemName: "video.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(5)
+                                .background(.black.opacity(0.55), in: Circle())
+                                .allowsHitTesting(false)
                         }
 
                         Spacer()
@@ -1533,7 +1824,8 @@ private struct LibraryFacePickerOverlay: View {
                                         faceID: face.faceID,
                                         itemID: face.itemID,
                                         faceRect: face.faceRect,
-                                        title: item?.name ?? "Photo",
+                                        frameTime: face.frameTime,
+                                        title: item?.name ?? "Item",
                                         subtitle: "Currently: \(owner)",
                                         mode: .picker(face)
                                     ))
@@ -1547,7 +1839,7 @@ private struct LibraryFacePickerOverlay: View {
                                                 onClose()
                                             }
                                         } label: {
-                                            FaceCropImage(itemID: face.itemID, faceRect: face.faceRect)
+                                            FaceCropImage(itemID: face.itemID, faceRect: face.faceRect, frameTime: face.frameTime)
                                                 .frame(width: 96, height: 96)
                                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                                 .overlay(
@@ -1619,6 +1911,7 @@ private struct InspectedFaceContext: Identifiable {
     let faceID: String
     let itemID: String
     let faceRect: CGRect
+    var frameTime: Double? = nil
     let title: String
     let subtitle: String?
     let mode: Mode
@@ -1777,21 +2070,34 @@ private struct FullPhotoLightboxOverlay: View {
                     Divider()
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            Text("People in photo:")
+                            Text(item?.kind == .video ? "People in video:" : "People in photo:")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
                             ForEach(itemFaces) { f in
                                 let label: String = {
+                                    let base: String
                                     if let pid = f.personID, let p = store.person(withID: pid) {
-                                        return store.displayName(p)
+                                        base = store.displayName(p)
                                     } else if let dpid = f.doubtPersonID, let p = store.person(withID: dpid) {
                                         let pct = Int(((f.doubtConfidence ?? 0.5) * 100).rounded())
-                                        return "\(store.displayName(p))? (\(pct)%)"
+                                        base = "\(store.displayName(p))? (\(pct)%)"
+                                    } else {
+                                        base = "Unknown"
                                     }
-                                    return "Unknown"
+                                    if let ft = f.frameTime {
+                                        return "\(base) • \(formatVideoTimestamp(ft))"
+                                    }
+                                    return base
+                                }()
+                                let sameFrame: Bool = {
+                                    switch (f.frameTime, context.frameTime) {
+                                    case (nil, nil): return true
+                                    case let (a?, b?): return abs(a - b) < 0.05
+                                    default: return false
+                                    }
                                 }()
                                 HStack(spacing: 6) {
-                                    FaceCropImage(itemID: f.itemID, faceRect: f.faceRect)
+                                    FaceCropImage(itemID: f.itemID, faceRect: f.faceRect, frameTime: f.frameTime)
                                         .frame(width: 24, height: 24)
                                         .clipShape(Circle())
                                         .overlay(
@@ -1808,7 +2114,7 @@ private struct FullPhotoLightboxOverlay: View {
                                 .padding(.vertical, 4)
                                 .background(Color.primary.opacity(f.faceID == context.faceID ? 0.12 : 0.05), in: Capsule())
                                 .onHover { inside in
-                                    hoveredFaceRect = inside ? f.faceRect : nil
+                                    hoveredFaceRect = (inside && sameFrame) ? f.faceRect : nil
                                 }
                             }
                         }
@@ -1907,7 +2213,7 @@ private struct FullPhotoLightboxOverlay: View {
             )
             .shadow(color: .black.opacity(0.38), radius: 28, y: 12)
         }
-        .task(id: context.itemID) {
+        .task(id: "\(context.itemID)|\(context.frameTime.map { String(Int(($0 * 100).rounded())) } ?? "")") {
             isLoadingFull = true
             guard let item else {
                 isLoadingFull = false
@@ -1915,11 +2221,20 @@ private struct FullPhotoLightboxOverlay: View {
             }
             itemFaces = await store.facePreviews(for: item)
             let account = store.account(for: item)
-            image = await ThumbnailService.shared.image(for: item, account: account)
-            if item.kind == .photo, let account,
-               let full = try? await MediaLoader.shared.image(for: item, account: account, maxPixel: 2400),
-               !Task.isCancelled {
-                image = full
+            if context.frameTime != nil {
+                image = await VideoFrameService.shared.image(
+                    for: item,
+                    account: account,
+                    frameTime: context.frameTime,
+                    maxPixel: 1600
+                )
+            } else {
+                image = await ThumbnailService.shared.image(for: item, account: account)
+                if item.kind == .photo, let account,
+                   let full = try? await MediaLoader.shared.image(for: item, account: account, maxPixel: 2400),
+                   !Task.isCancelled {
+                    image = full
+                }
             }
             isLoadingFull = false
         }

@@ -124,6 +124,7 @@ struct GalleryGridView: View {
                 }
                 .simultaneousGesture(TapGesture().onEnded { focused = true })
             }
+            .softTopScrollEdge()
             .focusable()
             .focused($focused)
             .focusEffectDisabled()
@@ -206,9 +207,15 @@ struct SectionHeader: View {
         .padding(.top, 10)
         .padding(.bottom, 8)
         .background(
-            LinearGradient(colors: [Color(nsColor: .windowBackgroundColor).opacity(0.92),
-                                    Color(nsColor: .windowBackgroundColor).opacity(0)],
-                           startPoint: .top, endPoint: .bottom)
+            LinearGradient(
+                stops: [
+                    .init(color: Color(nsColor: .windowBackgroundColor).opacity(0.55), location: 0.0),
+                    .init(color: Color(nsColor: .windowBackgroundColor).opacity(0.22), location: 0.55),
+                    .init(color: Color(nsColor: .windowBackgroundColor).opacity(0.0), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
         )
     }
 }

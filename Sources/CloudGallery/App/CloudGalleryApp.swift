@@ -3,13 +3,19 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuObserver: NSObjectProtocol?
+    private var windowObserver: NSObjectProtocol?
+    private var splitObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Lets the app come to the front and get a menu bar even when launched via `swift run`.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         stripServicesMenu()
-        DispatchQueue.main.async { [weak self] in self?.stripServicesMenu() }
+        WindowChrome.configureAllWindows()
+        DispatchQueue.main.async { [weak self] in
+            self?.stripServicesMenu()
+            WindowChrome.configureAllWindows()
+        }
         menuObserver = NotificationCenter.default.addObserver(
             forName: NSMenu.didBeginTrackingNotification,
             object: nil,
@@ -17,13 +23,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor in self?.stripServicesMenu() }
         }
+        windowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            let win = note.object as? NSWindow
+            Task { @MainActor in
+                if let win { WindowChrome.configure(win) }
+                else { WindowChrome.configureAllWindows() }
+            }
+        }
+        splitObserver = NotificationCenter.default.addObserver(
+            forName: NSSplitView.didResizeSubviewsNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            guard let splitView = note.object as? NSSplitView else { return }
+            MainActor.assumeIsolated {
+                WindowChrome.configure(splitView)
+            }
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         stripServicesMenu()
+        WindowChrome.configureAllWindows()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+            await CloudPlaceholderEvictor.shared.evictAllPending()
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 2.0)
+    }
 
     @MainActor
     private func stripServicesMenu() {
@@ -67,18 +104,13 @@ struct CloudGalleryApp: App {
                 .trackWindow { updater.mainWindow = $0 }
                 .task {
                     await store.load()
+                }
+                .task {
                     await AppUpdater.shared.checkOnLaunchIfNeeded()
                 }
-                .sheet(item: updater.sheetBinding(for: .main)) { sheet in
-                    Group {
-                        switch sheet {
-                        case .update:
-                            UpdateSheetView(updater: updater)
-                        case .changelog:
-                            ChangelogView(updater: updater)
-                        }
-                    }
-                    .tint(accent.color)
+                .sheet(isPresented: updater.modalBinding(for: .main)) {
+                    UpdaterModalView(updater: updater)
+                        .tint(accent.color)
                 }
                 .updateConfirmationAlert(
                     updater: updater,
@@ -143,6 +175,7 @@ struct CloudGalleryApp: App {
             SettingsView()
                 .environment(store)
                 .tint(accent.color)
+                .trackWindow { _ in }
         }
     }
 }

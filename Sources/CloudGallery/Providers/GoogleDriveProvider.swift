@@ -7,7 +7,8 @@ struct GoogleDriveProvider: CloudProvider {
 
     private static let fileFields =
         "id,name,mimeType,size,createdTime,modifiedTime,trashed,parents,md5Checksum," +
-        "imageMediaMetadata(width,height,time),videoMediaMetadata(width,height)"
+        "imageMediaMetadata(width,height,time,location(latitude,longitude),cameraMake,cameraModel,focalLength,aperture,exposureTime,isoSpeed,lens)," +
+        "videoMediaMetadata(width,height,durationMillis)"
 
     // MARK: Connect
 
@@ -62,6 +63,10 @@ struct GoogleDriveProvider: CloudProvider {
                 ?? .now
             let w = f.imageMediaMetadata?.width ?? f.videoMediaMetadata?.width
             let h = f.imageMediaMetadata?.height ?? f.videoMediaMetadata?.height
+            let imgMeta = f.imageMediaMetadata
+            let lat = PlaceKey.isValid(imgMeta?.location?.latitude, imgMeta?.location?.longitude) ? imgMeta?.location?.latitude : nil
+            let lon = lat != nil ? imgMeta?.location?.longitude : nil
+            let duration: Double? = f.videoMediaMetadata?.durationMillis.flatMap { $0.value > 0 ? Double($0.value) / 1000.0 : nil }
             var folder = ""
             if let parent = f.parents?.first { folder = await resolver.path(for: parent, fetch: fetchFolder) }
 
@@ -69,7 +74,16 @@ struct GoogleDriveProvider: CloudProvider {
                 id: MediaItem.makeID(accountID: account.id, remoteID: f.id),
                 accountID: account.id, remoteID: f.id, name: name, kind: mediaKind, date: date,
                 size: Int64(f.size ?? "") ?? 0, width: w, height: h, folder: folder,
-                mimeType: f.mimeType, versionTag: f.md5Checksum ?? f.modifiedTime)
+                mimeType: f.mimeType, versionTag: f.md5Checksum ?? f.modifiedTime,
+                latitude: lat, longitude: lon, duration: duration,
+                cameraMake: imgMeta?.cameraMake?.trimmingCharacters(in: .whitespacesAndNewlines),
+                cameraModel: imgMeta?.cameraModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+                lensModel: imgMeta?.lens?.trimmingCharacters(in: .whitespacesAndNewlines),
+                focalLength: imgMeta?.focalLength,
+                aperture: imgMeta?.aperture,
+                exposureTime: imgMeta?.exposureTime,
+                iso: imgMeta?.isoSpeed,
+                metadataVersion: 2)
         }
 
         // Incremental: replay the change feed.
@@ -174,8 +188,39 @@ private struct DriveFile: Decodable {
     let imageMediaMetadata: ImageMeta?
     let videoMediaMetadata: VideoMeta?
 
-    struct ImageMeta: Decodable { let width: Int?; let height: Int?; let time: String? }
-    struct VideoMeta: Decodable { let width: Int?; let height: Int? }
+    struct ImageMeta: Decodable {
+        struct Location: Decodable { let latitude: Double?; let longitude: Double? }
+        let width: Int?
+        let height: Int?
+        let time: String?
+        let location: Location?
+        let cameraMake: String?
+        let cameraModel: String?
+        let focalLength: Double?
+        let aperture: Double?
+        let exposureTime: Double?
+        let isoSpeed: Int?
+        let lens: String?
+    }
+    struct VideoMeta: Decodable {
+        let width: Int?
+        let height: Int?
+        let durationMillis: StringOrInt64?
+    }
+}
+
+private struct StringOrInt64: Decodable {
+    let value: Int64
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let n = try? container.decode(Int64.self) {
+            value = n
+        } else if let s = try? container.decode(String.self), let n = Int64(s) {
+            value = n
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Expected Int64 or numeric String")
+        }
+    }
 }
 
 private struct FileList: Decodable {

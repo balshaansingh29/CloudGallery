@@ -83,13 +83,18 @@ struct DropboxProvider: CloudProvider {
                     let dir = (display as NSString).deletingLastPathComponent
                     let folder = String(dir.drop(while: { $0 == "/" }))
 
+                    let lat = PlaceKey.isValid(meta?.location?.latitude, meta?.location?.longitude) ? meta?.location?.latitude : nil
+                    let lon = lat != nil ? meta?.location?.longitude : nil
+                    let duration: Double? = (meta?.duration).flatMap { $0 > 0 ? Double($0) / 1000.0 : nil }
+
                     if isFull { seen.insert(path) }
                     batch.upserts.append(MediaItem(
                         id: MediaItem.makeID(accountID: account.id, remoteID: path),
                         accountID: account.id, remoteID: path, name: name, kind: mediaKind,
                         date: date, size: e.size ?? 0,
                         width: meta?.dimensions?.width, height: meta?.dimensions?.height,
-                        folder: folder, mimeType: nil, versionTag: e.rev))
+                        folder: folder, mimeType: nil, versionTag: e.rev,
+                        latitude: lat, longitude: lon, duration: duration, metadataVersion: 2))
                 default:
                     break
                 }
@@ -181,7 +186,10 @@ private struct ListResult: Decodable {
             struct Meta: Decodable {
                 let dimensions: Dimensions?
                 let time_taken: String?
+                let location: Location?
+                let duration: Int64?
                 struct Dimensions: Decodable { let width: Int?; let height: Int? }
+                struct Location: Decodable { let latitude: Double?; let longitude: Double? }
             }
         }
     }

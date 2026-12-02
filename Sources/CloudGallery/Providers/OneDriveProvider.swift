@@ -51,7 +51,7 @@ struct OneDriveProvider: CloudProvider {
             var c = URLComponents(string: "\(graph)/me/drive/root/delta")!
             c.queryItems = [
                 URLQueryItem(name: "$select",
-                             value: "id,name,size,file,image,photo,video,parentReference,fileSystemInfo,deleted,eTag"),
+                             value: "id,name,size,file,image,photo,video,location,parentReference,fileSystemInfo,deleted,eTag"),
                 URLQueryItem(name: "$top", value: "500")
             ]
             next = c.url
@@ -71,7 +71,17 @@ struct OneDriveProvider: CloudProvider {
                 let date = e.photo?.takenDateTime.flatMap(DateParsing.iso)
                     ?? e.fileSystemInfo?.createdDateTime.flatMap(DateParsing.iso)
                     ?? .now
-                let dims = mediaKind == .photo ? e.image : e.video
+                let w = mediaKind == .photo ? (e.image?.width ?? e.video?.width) : (e.video?.width ?? e.image?.width)
+                let h = mediaKind == .photo ? (e.image?.height ?? e.video?.height) : (e.video?.height ?? e.image?.height)
+                let lat = PlaceKey.isValid(e.location?.latitude, e.location?.longitude) ? e.location?.latitude : nil
+                let lon = lat != nil ? e.location?.longitude : nil
+                let duration: Double? = (e.video?.duration).flatMap { $0 > 0 ? Double($0) / 1000.0 : nil }
+                let exposureTime: Double? = {
+                    guard let num = e.photo?.exposureNumerator, let den = e.photo?.exposureDenominator, den > 0, num > 0 else {
+                        return nil
+                    }
+                    return num / den
+                }()
                 var folder = ""
                 if let parent = e.parentReference?.id {
                     folder = await resolver.path(for: parent, fetch: fetchFolder)
@@ -80,8 +90,16 @@ struct OneDriveProvider: CloudProvider {
                 batch.upserts.append(MediaItem(
                     id: MediaItem.makeID(accountID: account.id, remoteID: e.id),
                     accountID: account.id, remoteID: e.id, name: name, kind: mediaKind,
-                    date: date, size: e.size ?? 0, width: dims?.width, height: dims?.height,
-                    folder: folder, mimeType: file.mimeType, versionTag: e.eTag))
+                    date: date, size: e.size ?? 0, width: w, height: h,
+                    folder: folder, mimeType: file.mimeType, versionTag: e.eTag,
+                    latitude: lat, longitude: lon, duration: duration,
+                    cameraMake: e.photo?.cameraMake?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    cameraModel: e.photo?.cameraModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    focalLength: e.photo?.focalLength,
+                    aperture: e.photo?.fNumber,
+                    exposureTime: exposureTime,
+                    iso: e.photo?.iso,
+                    metadataVersion: 2))
             }
             await emit(batch)
 
@@ -143,15 +161,27 @@ private struct DeltaPage: Decodable {
         let eTag: String?
         let file: FileFacet?
         let image: Dimensions?
-        let video: Dimensions?
+        let video: VideoFacet?
         let photo: Photo?
+        let location: Location?
         let parentReference: Parent?
         let fileSystemInfo: FSInfo?
         let deleted: Deleted?
 
         struct FileFacet: Decodable { let mimeType: String? }
         struct Dimensions: Decodable { let width: Int?; let height: Int? }
-        struct Photo: Decodable { let takenDateTime: String? }
+        struct VideoFacet: Decodable { let width: Int?; let height: Int?; let duration: Int64? }
+        struct Photo: Decodable {
+            let takenDateTime: String?
+            let cameraMake: String?
+            let cameraModel: String?
+            let fNumber: Double?
+            let exposureDenominator: Double?
+            let exposureNumerator: Double?
+            let focalLength: Double?
+            let iso: Int?
+        }
+        struct Location: Decodable { let latitude: Double?; let longitude: Double? }
         struct Parent: Decodable { let id: String? }
         struct FSInfo: Decodable { let createdDateTime: String? }
         struct Deleted: Decodable { let state: String? }

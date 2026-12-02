@@ -23,16 +23,9 @@ struct SettingsView: View {
         .frame(width: 600, height: 580)
         .onAppear { accent.refresh() }
         .trackWindow { updater.settingsWindow = $0 }
-        .sheet(item: updater.sheetBinding(for: .settings)) { sheet in
-            Group {
-                switch sheet {
-                case .update:
-                    UpdateSheetView(updater: updater)
-                case .changelog:
-                    ChangelogView(updater: updater)
-                }
-            }
-            .tint(accent.color)
+        .sheet(isPresented: updater.modalBinding(for: .settings)) {
+            UpdaterModalView(updater: updater)
+                .tint(accent.color)
         }
         .updateConfirmationAlert(
             updater: updater,

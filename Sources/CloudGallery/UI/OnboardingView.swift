@@ -30,6 +30,8 @@ struct OnboardingView: View {
     @AppStorage("gridCornerRadius") private var gridCornerRadius = 0.0
     @AppStorage("glassTint") private var glassTint = true
     @AppStorage("scanFaces") private var scanFaces = true
+    @AppStorage("scanOnlineVideosSlowly") private var scanOnlineVideosSlowly = false
+    @AppStorage("scanOnlineVideosOnlyOnCharging") private var scanOnlineVideosOnlyOnCharging = false
     @State private var updater = AppUpdater.shared
 
     private let steps: [(title: String, symbol: String)] = [
@@ -93,6 +95,9 @@ struct OnboardingView: View {
             finish(startSync: false)
             return .handled
         }
+        .onChange(of: scanFaces) { store.restartInsights() }
+        .onChange(of: scanOnlineVideosSlowly) { store.restartInsights() }
+        .onChange(of: scanOnlineVideosOnlyOnCharging) { store.handleOnlineVideoChargingStateChanged() }
     }
 
     private var stepTransition: AnyTransition {
@@ -744,6 +749,16 @@ struct OnboardingView: View {
 
                     Toggle("Group people automatically (on-device)", isOn: $scanFaces)
                         .font(.callout)
+
+                    Toggle("Slowly scan online videos in the cloud for faces", isOn: $scanOnlineVideosSlowly)
+                        .font(.callout)
+                        .disabled(!scanFaces)
+                        .padding(.leading, 18)
+
+                    Toggle("Only scan online videos while charging", isOn: $scanOnlineVideosOnlyOnCharging)
+                        .font(.callout)
+                        .disabled(!scanFaces)
+                        .padding(.leading, 36)
 
                     Toggle("Ask before installing app updates", isOn: Binding(
                         get: { updater.askBeforeUpdating },

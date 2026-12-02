@@ -53,13 +53,16 @@ enum UpdateState: Equatable {
 final class AppUpdater {
     static let shared = AppUpdater()
     static let repoSlug = "balshaansingh29/CloudGallery"
-    static let fallbackVersion = "1.2.3"
+    static let fallbackVersion = "1.3.0"
 
     var state: UpdateState = .idle
     var activeSheet: UpdaterSheet?
     var sheetHost: UpdaterSheetHost = .main
     var availableRelease: AppRelease?
     var pendingInstallConfirmation: AppRelease?
+    var returnToUpdateAfterChangelog = false
+    var isPostUpdateChangelog = false
+    var updatedFromVersion: String?
 
     var releaseHistory: [AppRelease] = []
     var isLoadingChangelog = false
@@ -67,6 +70,8 @@ final class AppUpdater {
 
     @ObservationIgnored weak var mainWindow: NSWindow?
     @ObservationIgnored weak var settingsWindow: NSWindow?
+    @ObservationIgnored private var hasCheckedOnLaunch = false
+    @ObservationIgnored private var pendingPostUpdateChangelog = false
 
     var showUpdateSheet: Bool {
         get { activeSheet == .update }
@@ -100,9 +105,13 @@ final class AppUpdater {
     }
 
     var currentVersion: String {
+        Self.resolveCurrentVersion()
+    }
+
+    private static func resolveCurrentVersion() -> String {
         let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? Self.fallbackVersion : trimmed
+        return trimmed.isEmpty ? fallbackVersion : trimmed
     }
 
     private var activeTask: Task<Void, Never>?
@@ -113,6 +122,7 @@ final class AppUpdater {
         static let autoInstall = "updater.autoInstall"
         static let lastChecked = "updater.lastChecked"
         static let skippedVersion = "updater.skippedVersion"
+        static let lastLaunchedVersion = "updater.lastLaunchedVersion"
     }
 
     private init() {
@@ -128,17 +138,31 @@ final class AppUpdater {
         self.autoInstallEnabled = defaults.bool(forKey: Keys.autoInstall)
         self.lastCheckedDate = defaults.object(forKey: Keys.lastChecked) as? Date
         self.skippedVersion = defaults.string(forKey: Keys.skippedVersion)
+
+        let current = Self.resolveCurrentVersion()
+        let previous = defaults.string(forKey: Keys.lastLaunchedVersion)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let previous, !previous.isEmpty {
+            if Self.isVersion(current, newerThan: previous) {
+                self.updatedFromVersion = previous
+                self.pendingPostUpdateChangelog = true
+            }
+        } else if defaults.bool(forKey: "hasCompletedOnboarding") || defaults.object(forKey: Keys.lastChecked) != nil {
+            self.updatedFromVersion = nil
+            self.pendingPostUpdateChangelog = true
+        }
+        defaults.set(current, forKey: Keys.lastLaunchedVersion)
     }
 
     func presentSheet(_ sheet: UpdaterSheet, preferredHost: UpdaterSheetHost? = nil) {
         let host: UpdaterSheetHost
         if let preferredHost {
             host = preferredHost
-        } else if settingsWindow?.isKeyWindow == true {
+        } else if settingsWindow?.isVisible == true && settingsWindow?.isKeyWindow == true {
             host = .settings
         } else if mainWindow != nil {
             host = .main
-        } else if settingsWindow != nil {
+        } else if settingsWindow?.isVisible == true {
             host = .settings
         } else {
             host = .main
@@ -152,27 +176,48 @@ final class AppUpdater {
             }
         }
 
+        if sheet == .changelog && activeSheet == .update {
+            returnToUpdateAfterChangelog = true
+        } else if sheet == .update {
+            returnToUpdateAfterChangelog = false
+            isPostUpdateChangelog = false
+        }
+
         sheetHost = host
         activeSheet = sheet
     }
 
     func dismissSheet() {
         activeSheet = nil
+        returnToUpdateAfterChangelog = false
+        isPostUpdateChangelog = false
     }
 
-    func presentChangelog(from host: UpdaterSheetHost? = nil) {
+    func presentChangelog(from host: UpdaterSheetHost? = nil, isPostUpdate: Bool = false) {
+        isPostUpdateChangelog = isPostUpdate
         presentSheet(.changelog, preferredHost: host)
-        if releaseHistory.isEmpty && !isLoadingChangelog {
-            Task { await loadChangelog() }
+        if (releaseHistory.isEmpty || changelogError != nil) && !isLoadingChangelog {
+            Task { await loadChangelog(force: releaseHistory.isEmpty) }
         }
     }
 
     func checkOnLaunchIfNeeded() async {
-        guard autoCheckEnabled else { return }
-        if let last = lastCheckedDate, Date().timeIntervalSince(last) < 12 * 3600 {
-            return
+        guard !hasCheckedOnLaunch else { return }
+        hasCheckedOnLaunch = true
+        if mainWindow == nil {
+            try? await Task.sleep(for: .milliseconds(450))
         }
-        await checkForUpdates(userInitiated: false)
+
+        let showPostUpdate = pendingPostUpdateChangelog
+        pendingPostUpdateChangelog = false
+
+        if autoCheckEnabled {
+            await checkForUpdates(userInitiated: false, from: .main)
+        }
+
+        if showPostUpdate && activeSheet == nil && !state.isBusy {
+            presentChangelog(from: .main, isPostUpdate: true)
+        }
     }
 
     func checkForUpdates(userInitiated: Bool, from host: UpdaterSheetHost? = nil) async {
@@ -242,6 +287,7 @@ final class AppUpdater {
         skippedVersion = release.version
         if activeSheet == .update {
             activeSheet = nil
+            returnToUpdateAfterChangelog = false
         }
     }
 

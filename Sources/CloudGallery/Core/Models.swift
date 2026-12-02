@@ -84,8 +84,70 @@ struct MediaItem: Codable, Identifiable, Hashable, Sendable {
     var folder: String             // "" = root
     var mimeType: String?
     var versionTag: String?        // etag / rev / checksum, used to invalidate caches
-    var latitude: Double?          // from EXIF GPS (folders on this Mac)
+    var latitude: Double?          // from EXIF / QuickTime / Spotlight GPS
     var longitude: Double?
+    var duration: Double? = nil    // video duration in seconds
+    var cameraMake: String? = nil
+    var cameraModel: String? = nil
+    var lensModel: String? = nil
+    var focalLength: Double? = nil // mm
+    var aperture: Double? = nil    // f-number
+    var exposureTime: Double? = nil // seconds
+    var iso: Int? = nil
+    var locationName: String? = nil
+    var metadataVersion: Int? = nil
+
+    init(
+        id: String,
+        accountID: String,
+        remoteID: String,
+        name: String,
+        kind: MediaKind,
+        date: Date,
+        size: Int64,
+        width: Int? = nil,
+        height: Int? = nil,
+        folder: String,
+        mimeType: String? = nil,
+        versionTag: String? = nil,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        duration: Double? = nil,
+        cameraMake: String? = nil,
+        cameraModel: String? = nil,
+        lensModel: String? = nil,
+        focalLength: Double? = nil,
+        aperture: Double? = nil,
+        exposureTime: Double? = nil,
+        iso: Int? = nil,
+        locationName: String? = nil,
+        metadataVersion: Int? = nil
+    ) {
+        self.id = id
+        self.accountID = accountID
+        self.remoteID = remoteID
+        self.name = name
+        self.kind = kind
+        self.date = date
+        self.size = size
+        self.width = width
+        self.height = height
+        self.folder = folder
+        self.mimeType = mimeType
+        self.versionTag = versionTag
+        self.latitude = latitude
+        self.longitude = longitude
+        self.duration = duration
+        self.cameraMake = cameraMake
+        self.cameraModel = cameraModel
+        self.lensModel = lensModel
+        self.focalLength = focalLength
+        self.aperture = aperture
+        self.exposureTime = exposureTime
+        self.iso = iso
+        self.locationName = locationName
+        self.metadataVersion = metadataVersion
+    }
 
     static func makeID(accountID: String, remoteID: String) -> String {
         accountID + "#" + remoteID

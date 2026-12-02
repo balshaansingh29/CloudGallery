@@ -202,6 +202,94 @@ extension View {
         self.buttonStyle(.borderedProminent)
         #endif
     }
+
+    @ViewBuilder
+    func seamlessWindowToolbar() -> some View {
+        if #available(macOS 15.0, *) {
+            self.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func windowToolbarVisible(_ visible: Bool) -> some View {
+        if #available(macOS 15.0, *) {
+            self.toolbarVisibility(visible ? .visible : .hidden, for: .windowToolbar)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func softTopScrollEdge() -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            self.scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+}
+
+/// Removes AppKit's titlebar/toolbar hairline separators and split-view vertical divider lines
+/// so macOS 26 Liquid Glass and dark-mode windows blend seamlessly with the top edge and sidebar.
+@MainActor
+enum WindowChrome {
+    static func configure(_ window: NSWindow) {
+        if window.titlebarSeparatorStyle != .none {
+            window.titlebarSeparatorStyle = .none
+        }
+        if let rootVC = window.contentViewController {
+            removeSplitSeparators(in: rootVC)
+        }
+        if let contentView = window.contentView {
+            hideSplitDividers(in: contentView)
+        }
+    }
+
+    static func configure(_ splitView: NSSplitView) {
+        if let splitController = splitView.delegate as? NSSplitViewController {
+            for item in splitController.splitViewItems where item.titlebarSeparatorStyle != .none {
+                item.titlebarSeparatorStyle = .none
+            }
+        }
+        for subview in splitView.subviews {
+            let className = String(describing: type(of: subview))
+            if className.contains("SplitDivider") && subview.alphaValue != 0 {
+                subview.alphaValue = 0
+            }
+        }
+    }
+
+    static func configureAllWindows() {
+        for window in NSApp.windows {
+            configure(window)
+        }
+    }
+
+    private static func removeSplitSeparators(in controller: NSViewController) {
+        if let split = controller as? NSSplitViewController {
+            for item in split.splitViewItems where item.titlebarSeparatorStyle != .none {
+                item.titlebarSeparatorStyle = .none
+            }
+        }
+        for child in controller.children {
+            removeSplitSeparators(in: child)
+        }
+    }
+
+    private static func hideSplitDividers(in view: NSView) {
+        if let splitView = view as? NSSplitView {
+            configure(splitView)
+        }
+        for subview in view.subviews {
+            hideSplitDividers(in: subview)
+        }
+    }
 }
 
 /// Lets nearby glass shapes blend and morph together on macOS 26; a plain container elsewhere.

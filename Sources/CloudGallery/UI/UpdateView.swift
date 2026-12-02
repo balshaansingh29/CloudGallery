@@ -1,6 +1,22 @@
 import AppKit
 import SwiftUI
 
+struct UpdaterModalView: View {
+    @Bindable var updater: AppUpdater
+
+    var body: some View {
+        Group {
+            switch updater.activeSheet {
+            case .changelog:
+                ChangelogView(updater: updater)
+            case .update, nil:
+                UpdateSheetView(updater: updater)
+            }
+        }
+        .animation(.fluid, value: updater.activeSheet)
+    }
+}
+
 struct UpdateSheetView: View {
     @Bindable var updater: AppUpdater
 
@@ -24,6 +40,11 @@ struct UpdateSheetView: View {
         .padding(24)
         .frame(width: 490)
         .animation(.fluid, value: updater.state)
+        .task {
+            if updater.state == .idle {
+                await updater.checkForUpdates(userInitiated: true, from: updater.sheetHost)
+            }
+        }
         .updateConfirmationAlert(updater: updater, isActive: updater.activeSheet == .update)
     }
 
@@ -191,7 +212,7 @@ struct UpdateSheetView: View {
                 ReleaseNotesView(markdown: release.notes)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 180)
+            .frame(minHeight: 110, idealHeight: 170, maxHeight: 220)
         }
         .padding(14)
         .glassSurface(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -230,9 +251,13 @@ struct UpdateSheetView: View {
                 }
 
             case .error:
+                Button("Changelog…") {
+                    updater.presentChangelog(from: updater.sheetHost)
+                }
                 if let release = updater.availableRelease {
                     Link("Download Manually", destination: release.releasePageURL)
                         .font(.callout)
+                        .padding(.leading, 4)
                 }
                 Spacer()
                 Button("Close") {
@@ -277,11 +302,23 @@ struct ChangelogView: View {
                     .frame(width: 54, height: 54)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Changelog")
+                    Text(updater.isPostUpdateChangelog ? "What's New in \(updater.currentVersion)" : "Changelog")
                         .font(.title3.weight(.semibold))
-                    Text("Cloud Gallery \(updater.currentVersion) • Release History")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    if updater.isPostUpdateChangelog {
+                        if let prev = updater.updatedFromVersion {
+                            Text("Updated from \(prev) → \(updater.currentVersion)")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Cloud Gallery \(updater.currentVersion) • Recently Updated")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("Cloud Gallery \(updater.currentVersion) • Release History")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
 
@@ -302,7 +339,13 @@ struct ChangelogView: View {
             changelogBody
 
             HStack {
-                if let url = URL(string: "https://github.com/\(AppUpdater.repoSlug)/releases") {
+                if updater.returnToUpdateAfterChangelog {
+                    Button {
+                        updater.presentSheet(.update, preferredHost: updater.sheetHost)
+                    } label: {
+                        Label("Back to Update", systemImage: "chevron.left")
+                    }
+                } else if let url = URL(string: "https://github.com/\(AppUpdater.repoSlug)/releases") {
                     Link("All Releases on GitHub", destination: url)
                         .font(.callout)
                 }
@@ -320,8 +363,8 @@ struct ChangelogView: View {
         .padding(24)
         .frame(width: 560)
         .task {
-            if updater.releaseHistory.isEmpty && !updater.isLoadingChangelog {
-                await updater.loadChangelog()
+            if (updater.releaseHistory.isEmpty || updater.changelogError != nil) && !updater.isLoadingChangelog {
+                await updater.loadChangelog(force: updater.releaseHistory.isEmpty)
             }
         }
         .updateConfirmationAlert(updater: updater, isActive: updater.activeSheet == .changelog)
@@ -386,7 +429,7 @@ struct ChangelogView: View {
                     .font(.headline)
 
                 if isInstalled {
-                    badge("Installed", tint: .green)
+                    badge(updater.isPostUpdateChangelog ? "Installed • New" : "Installed", tint: .green)
                 } else if isNewer {
                     badge("Update Available", tint: .accentColor)
                 } else if isLatest {
@@ -415,6 +458,12 @@ struct ChangelogView: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassSurface(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            if updater.isPostUpdateChangelog && isInstalled {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.green.opacity(0.45), lineWidth: 1)
+            }
+        }
     }
 
     private func badge(_ text: String, tint: Color) -> some View {
@@ -509,6 +558,19 @@ struct ReleaseNotesView: View {
 }
 
 extension AppUpdater {
+    func modalBinding(for host: UpdaterSheetHost) -> Binding<Bool> {
+        Binding(
+            get: { self.sheetHost == host && self.activeSheet != nil },
+            set: { presented in
+                if !presented && self.sheetHost == host {
+                    self.activeSheet = nil
+                    self.returnToUpdateAfterChangelog = false
+                    self.isPostUpdateChangelog = false
+                }
+            }
+        )
+    }
+
     func sheetBinding(for host: UpdaterSheetHost) -> Binding<UpdaterSheet?> {
         Binding(
             get: { self.sheetHost == host ? self.activeSheet : nil },
@@ -559,6 +621,7 @@ private struct WindowTrackerView: NSViewRepresentable {
         let view = NSView()
         DispatchQueue.main.async { [weak view] in
             if let window = view?.window {
+                WindowChrome.configure(window)
                 onResolve(window)
             }
         }
@@ -568,6 +631,7 @@ private struct WindowTrackerView: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         DispatchQueue.main.async { [weak nsView] in
             if let window = nsView?.window {
+                WindowChrome.configure(window)
                 onResolve(window)
             }
         }
