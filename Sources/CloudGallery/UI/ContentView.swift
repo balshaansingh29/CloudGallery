@@ -26,6 +26,8 @@ struct ContentView: View {
         } detail: {
             if store.selection == .places {
                 PlacesMapView()
+            } else if store.selection == .backup {
+                BackupView()
             } else {
                 GalleryGridView()
             }
@@ -65,24 +67,28 @@ struct ContentView: View {
                     .help(updater.availableRelease.map { "Install \($0.title)" } ?? "Software Update")
                 }
 
-                Button { store.toggleSelectMode() } label: {
-                    Label(store.selectMode ? "Done" : "Select",
-                          systemImage: store.selectMode ? "checkmark.circle.fill" : "checkmark.circle")
-                        .contentTransition(.symbolEffect(.replace))
-                }
-                .help(store.selectMode ? "Finish selecting" : "Select photos")
-                .disabled(store.sections.isEmpty)
+                if store.selection != .backup {
+                    Button { store.toggleSelectMode() } label: {
+                        Label(store.selectMode ? "Done" : "Select",
+                              systemImage: store.selectMode ? "checkmark.circle.fill" : "checkmark.circle")
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    .help(store.selectMode ? "Finish selecting" : "Select photos")
+                    .disabled(store.sections.isEmpty)
 
-                Picker("Group by", selection: $store.grouping) {
-                    Text("Months").tag(Grouping.month)
-                    Text("Days").tag(Grouping.day)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 150)
+                    Picker("Group by", selection: $store.grouping) {
+                        Text("Months").tag(Grouping.month)
+                        Text("Days").tag(Grouping.day)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 150)
 
-                Slider(value: $store.thumbSize, in: 90...320)
-                    .frame(width: 110)
-                    .help("Thumbnail size")
+                    Slider(value: $store.thumbSize, in: 90...320)
+                        .frame(width: 110)
+                        .help("Thumbnail size")
+                }
+
+                DriveBackupToolbarMenu()
 
                 Button {
                     store.syncAll()
@@ -200,7 +206,12 @@ struct ContentView: View {
             Text(store.operationError ?? "")
         }
         .onChange(of: store.selection) { store.refilter() }
-        .onChange(of: store.searchText) { store.searchChanged() }
+        .onChange(of: store.searchText) {
+            if !store.searchText.isEmpty && store.selection == .backup {
+                store.selection = .all
+            }
+            store.searchChanged()
+        }
         .onChange(of: store.grouping) { store.refilter() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             store.syncIfStale()
@@ -253,6 +264,7 @@ struct SidebarView: View {
     @Environment(\.openSettings) private var openSettings
     @State private var hoveringSettings = false
     @State private var processesExpanded = false
+    @State private var processesTracker = ProcessesHitAreaTracker()
     @State private var updater = AppUpdater.shared
     @State private var cacheStatus = CacheStatus.shared
 
@@ -329,7 +341,7 @@ struct SidebarView: View {
                 .disabled(store.counts.total < 2)
             }
 
-            Section {
+            Section("My Albums") {
                 ForEach(store.userAlbums) { album in
                     Label(album.name, systemImage: "rectangle.stack")
                         .badge(album.itemIDs.count)
@@ -345,14 +357,13 @@ struct SidebarView: View {
                         }
                         .transition(.opacity.combined(with: .move(edge: .leading)))
                 }
-            } header: {
-                HStack {
-                    Text("My Albums")
-                    Spacer()
-                    Button { store.promptNewAlbum() } label: { Image(systemName: "plus") }
-                        .buttonStyle(.pressable)
-                        .help("New Album")
+                Button {
+                    store.promptNewAlbum()
+                } label: {
+                    Label("New Album…", systemImage: "plus.circle")
                 }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
             }
 
             Section("Sources") {
@@ -367,6 +378,11 @@ struct SidebarView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
+            }
+
+            Section("Drive Backup") {
+                DriveBackupSidebarRow()
+                    .tag(SidebarSelection.backup)
             }
 
             if !store.people.isEmpty || store.insightsStatus != nil {
@@ -467,6 +483,9 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .softTopScrollEdge()
+        .onAppear {
+            store.openSettingsWindow = { openSettings() }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             let processes = activeProcesses
             let hasActivity = !processes.isEmpty
@@ -486,6 +505,7 @@ struct SidebarView: View {
                     ExpandedProcessesCard(processes: processes) {
                         withAnimation(.fluid) { processesExpanded = false }
                     }
+                    .background(ProcessesHitAreaAnchor(tracker: processesTracker, role: .card))
                     .padding(.horizontal, 8)
                     .padding(.bottom, 6)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -526,15 +546,21 @@ struct SidebarView: View {
 
                     if processes.count == 1, let progress = processes.first {
                         Spacer(minLength: 2)
-                        SidebarProgressView(progress: progress)
-                            .padding(.trailing, 10)
-                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                        HStack(spacing: 5) {
+                            SidebarProgressView(progress: progress)
+                            if progress.id == "backup" {
+                                BackupQuickControlButton(backup: store.backup)
+                            }
+                        }
+                        .padding(.trailing, 10)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
                     } else if processes.count >= 2 {
                         Spacer(minLength: 2)
                         ExpandableCircularProcessesButton(
                             processes: processes,
                             isExpanded: $processesExpanded
                         )
+                        .background(ProcessesHitAreaAnchor(tracker: processesTracker, role: .button))
                         .padding(.trailing, 10)
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
@@ -543,6 +569,14 @@ struct SidebarView: View {
             }
             .animation(.fluid, value: cacheStatus.limitAlert)
             .animation(.fluid, value: processesExpanded)
+            .background(
+                ProcessesOutsideClickMonitor(
+                    isActive: processesExpanded && processes.count >= 2,
+                    tracker: processesTracker
+                ) {
+                    withAnimation(.fluid) { processesExpanded = false }
+                }
+            )
             .onChange(of: processes.count) { _, count in
                 if count < 2 && processesExpanded {
                     processesExpanded = false
@@ -706,7 +740,36 @@ private struct ExpandableCircularProcessesButton: View {
     }
 }
 
+private struct BackupQuickControlButton: View {
+    let backup: BackupManager
+
+    var body: some View {
+        if backup.state == .backingUp {
+            Button {
+                backup.pauseBackup()
+            } label: {
+                Image(systemName: "pause.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Pause Backup")
+        } else if backup.state.isPaused && backup.isDriveConnected {
+            Button {
+                backup.startOrResumeBackup()
+            } label: {
+                Image(systemName: "play.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.tint)
+            }
+            .buttonStyle(.plain)
+            .help("Resume Backup")
+        }
+    }
+}
+
 private struct ExpandedProcessesCard: View {
+    @Environment(LibraryStore.self) private var store
     let processes: [ActivityProgress]
     let onCollapse: () -> Void
     @State private var accent = SystemAccent.shared
@@ -744,6 +807,9 @@ private struct ExpandedProcessesCard: View {
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             Spacer(minLength: 4)
+                            if process.id == "backup" {
+                                BackupQuickControlButton(backup: store.backup)
+                            }
                             if let fraction = process.fraction {
                                 Text("\(Int((fraction * 100).rounded()))%")
                                     .font(.caption2)
@@ -778,6 +844,136 @@ private struct ExpandedProcessesCard: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
         )
+    }
+}
+
+@MainActor
+private final class ProcessesHitAreaTracker {
+    weak var cardView: NSView?
+    weak var buttonView: NSView?
+    weak var hostWindow: NSWindow?
+
+    func contains(windowPoint: NSPoint, in window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        for view in [cardView, buttonView].compactMap({ $0 }) where view.window === window {
+            let local = view.convert(windowPoint, from: nil)
+            if view.bounds.contains(local) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+private struct ProcessesHitAreaAnchor: NSViewRepresentable {
+    enum Role { case card, button }
+    let tracker: ProcessesHitAreaTracker
+    let role: Role
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        assign(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        assign(nsView)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: ()) {}
+
+    private func assign(_ view: NSView) {
+        switch role {
+        case .card: tracker.cardView = view
+        case .button: tracker.buttonView = view
+        }
+        if let w = view.window {
+            tracker.hostWindow = w
+        }
+    }
+}
+
+private struct ProcessesOutsideClickMonitor: NSViewRepresentable {
+    let isActive: Bool
+    let tracker: ProcessesHitAreaTracker
+    let onDismiss: () -> Void
+
+    final class Coordinator {
+        var monitor: Any?
+        var isActive = false
+        var tracker: ProcessesHitAreaTracker?
+        var onDismiss: (() -> Void)?
+        weak var hostView: NSView?
+
+        func sync() {
+            guard isActive else {
+                removeMonitor()
+                return
+            }
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                guard let self, self.isActive else { return event }
+                let shouldDismiss = MainActor.assumeIsolated {
+                    let targetWindow = self.hostView?.window ?? self.tracker?.hostWindow
+                    guard let targetWindow, event.window === targetWindow else {
+                        return false
+                    }
+                    if let tracker = self.tracker, tracker.contains(windowPoint: event.locationInWindow, in: event.window) {
+                        return false
+                    }
+                    return true
+                }
+                if shouldDismiss {
+                    let dismiss = self.onDismiss
+                    Task { @MainActor in
+                        dismiss?()
+                    }
+                }
+                return event
+            }
+        }
+
+        func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        deinit {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        context.coordinator.hostView = view
+        updateCoordinator(context.coordinator, view: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.hostView = nsView
+        updateCoordinator(context.coordinator, view: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.isActive = false
+        coordinator.removeMonitor()
+    }
+
+    private func updateCoordinator(_ coordinator: Coordinator, view: NSView) {
+        coordinator.isActive = isActive
+        coordinator.tracker = tracker
+        coordinator.onDismiss = onDismiss
+        if let w = view.window {
+            tracker.hostWindow = w
+        }
+        coordinator.sync()
     }
 }
 
@@ -819,3 +1015,185 @@ struct SourceRow: View {
         }
     }
 }
+private struct DriveBackupToolbarMenu: View {
+    @Environment(LibraryStore.self) private var store
+    @State private var backup = BackupManager.shared
+
+    private var pending: Int {
+        backup.diff.pendingActionCount(mirrorDeletions: backup.config.mirrorDeletions)
+    }
+
+    var body: some View {
+        Menu {
+            Button(driveBackupMenuStatusSummary(backup)) {}
+                .disabled(true)
+
+            Divider()
+
+            if backup.state == .backingUp {
+                Button("Pause Backup", systemImage: "pause.fill") {
+                    backup.pauseBackup()
+                }
+            } else if case .paused(let reason) = backup.state {
+                Button("Resume Backup", systemImage: "play.fill") {
+                    backup.startOrResumeBackup()
+                }
+                .disabled(reason == .driveDisconnected && !backup.isDriveConnected)
+            } else if backup.hasDestination {
+                Button(pending > 0 ? "Back Up Changes Now" : "Up to Date",
+                       systemImage: pending > 0 ? "externaldrive.badge.timemachine" : "checkmark") {
+                    backup.startOrResumeBackup()
+                }
+                .disabled(!backup.isDriveConnected || backup.state == .scanning || pending == 0 || backup.driveInfo?.isWritable == false)
+            } else {
+                Button("Choose Backup Drive…", systemImage: "externaldrive.badge.plus") {
+                    backup.chooseDestination()
+                }
+            }
+
+            if backup.hasDestination {
+                Button("Scan for Changes", systemImage: "arrow.clockwise") {
+                    backup.scanForChanges(force: true)
+                }
+                .disabled(!backup.isDriveConnected || backup.state.isBusy)
+
+                Divider()
+
+                Button("Change Backup Drive…", systemImage: "externaldrive.badge.plus") {
+                    backup.chooseDestination()
+                }
+                Button("Reveal Backup in Finder", systemImage: "folder") {
+                    backup.revealInFinder()
+                }
+                .disabled(!backup.isDriveConnected)
+            }
+
+            Divider()
+
+            Button("Open Drive Backup", systemImage: "externaldrive.badge.timemachine") {
+                store.openDriveBackup()
+            }
+            Button("Backup Settings…", systemImage: "gearshape") {
+                store.openBackupSettings()
+            }
+        } label: {
+            if backup.state == .backingUp || backup.state == .scanning {
+                MinimalLoader(size: 14, lineWidth: 1.6)
+            } else if backup.hasDestination && !backup.isDriveConnected {
+                Image(systemName: "externaldrive.badge.exclamationmark")
+                    .foregroundStyle(.orange)
+            } else if backup.state.isPaused {
+                Image(systemName: "externaldrive.badge.timemachine")
+                    .foregroundStyle(.orange)
+            } else if backup.hasDestination && pending > 0 {
+                Image(systemName: "externaldrive.badge.timemachine")
+                    .foregroundStyle(.tint)
+            } else {
+                Image(systemName: "externaldrive.badge.timemachine")
+            }
+        }
+        .help("Drive Backup — \(driveBackupMenuStatusSummary(backup))")
+    }
+}
+
+private struct DriveBackupSidebarRow: View {
+    @Environment(LibraryStore.self) private var store
+    @State private var backup = BackupManager.shared
+
+    private var pending: Int {
+        backup.diff.pendingActionCount(mirrorDeletions: backup.config.mirrorDeletions)
+    }
+
+    private var rowTitle: String {
+        backup.driveInfo?.displayName ?? "External Drive"
+    }
+
+    private var rowSymbol: String {
+        if backup.hasDestination && !backup.isDriveConnected {
+            return "externaldrive.badge.exclamationmark"
+        }
+        return "externaldrive.badge.timemachine"
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Label(rowTitle, systemImage: rowSymbol)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            statusBadge
+        }
+        .help(driveBackupMenuStatusSummary(backup))
+        .contextMenu {
+            if backup.state == .backingUp {
+                Button("Pause Backup", systemImage: "pause.fill") {
+                    backup.pauseBackup()
+                }
+            } else if case .paused(let reason) = backup.state {
+                Button("Resume Backup", systemImage: "play.fill") {
+                    backup.startOrResumeBackup()
+                }
+                .disabled(reason == .driveDisconnected && !backup.isDriveConnected)
+            } else if backup.hasDestination {
+                Button(pending > 0 ? "Back Up Changes Now" : "Up to Date",
+                       systemImage: "play.fill") {
+                    backup.startOrResumeBackup()
+                }
+                .disabled(!backup.isDriveConnected || backup.state == .scanning || pending == 0 || backup.driveInfo?.isWritable == false)
+            } else {
+                Button("Choose Backup Drive…", systemImage: "externaldrive.badge.plus") {
+                    backup.chooseDestination()
+                }
+            }
+
+            if backup.hasDestination {
+                Button("Scan for Changes", systemImage: "arrow.clockwise") {
+                    backup.scanForChanges(force: true)
+                }
+                .disabled(!backup.isDriveConnected || backup.state.isBusy)
+
+                Divider()
+
+                Button("Change Backup Drive…", systemImage: "externaldrive.badge.plus") {
+                    backup.chooseDestination()
+                }
+                Button("Reveal Backup in Finder", systemImage: "folder") {
+                    backup.revealInFinder()
+                }
+                .disabled(!backup.isDriveConnected)
+            }
+
+            Divider()
+
+            Button("Backup Settings…", systemImage: "gearshape") {
+                store.openBackupSettings()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        if backup.state == .backingUp || backup.state == .scanning {
+            MinimalLoader(size: 11, lineWidth: 1.4)
+        } else if backup.hasDestination {
+            if !backup.isDriveConnected {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if backup.state.isPaused {
+                Image(systemName: "pause.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if pending > 0 {
+                Text("\(pending)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+            }
+        }
+    }
+}
+
+

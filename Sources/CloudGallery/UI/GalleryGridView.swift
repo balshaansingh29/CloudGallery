@@ -1,12 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// Where every visible cell sits, in the scroll content's coordinate space (used to find the photo under the pointer).
-private struct CellFrames: PreferenceKey {
-    static var defaultValue: [String: CGRect] = [:]
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue()) { $1 }
-    }
+/// Tracks the hovered cell ID without triggering SwiftUI state invalidations on pointer movement.
+@MainActor
+private final class HoverTracker {
+    var hoveredID: String?
 }
 
 struct GalleryGridView: View {
@@ -15,9 +13,8 @@ struct GalleryGridView: View {
     @AppStorage("gridCornerRadius") private var cornerRadius = 0.0
     @FocusState private var focused: Bool
 
-    @State private var frames: [String: CGRect] = [:]
+    @State private var hoverTracker = HoverTracker()
     @State private var contentWidth: CGFloat = 800
-    @State private var hoverPoint: CGPoint?
     @State private var pressureMonitor: Any?
     @State private var lastStage = 0
 
@@ -94,12 +91,14 @@ struct GalleryGridView: View {
                                              isFavorite: store.favorites.contains(item.id),
                                              isLive: store.liveMap[item.id] != nil,
                                              selectMode: store.selectMode,
-                                             cornerRadius: cornerRadius)
-                                        .background(GeometryReader { geo in
-                                            Color.clear.preference(
-                                                key: CellFrames.self,
-                                                value: [item.id: geo.frame(in: .named("grid"))])
-                                        })
+                                             cornerRadius: cornerRadius,
+                                             onHoverChange: { inside in
+                                                 if inside {
+                                                     hoverTracker.hoveredID = item.id
+                                                 } else if hoverTracker.hoveredID == item.id {
+                                                     hoverTracker.hoveredID = nil
+                                                 }
+                                             })
                                         .transition(.scale(scale: 0.6).combined(with: .opacity))
                                 }
                             }
@@ -110,18 +109,10 @@ struct GalleryGridView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 24)
-                .coordinateSpace(name: "grid")
                 .background(GeometryReader { geo in
                     Color.clear.onAppear { contentWidth = geo.size.width }
                         .onChange(of: geo.size.width) { contentWidth = geo.size.width }
                 })
-                .onPreferenceChange(CellFrames.self) { frames = $0 }
-                .onContinuousHover(coordinateSpace: .named("grid")) { phase in
-                    switch phase {
-                    case .active(let point): hoverPoint = point
-                    case .ended: hoverPoint = nil
-                    }
-                }
                 .simultaneousGesture(TapGesture().onEnded { focused = true })
             }
             .softTopScrollEdge()
@@ -176,8 +167,7 @@ struct GalleryGridView: View {
             defer { lastStage = stage }
             guard stage == 2, lastStage < 2,
                   store.viewerItemID == nil, store.editingItemID == nil,
-                  let point = hoverPoint,
-                  let id = frames.first(where: { $0.value.contains(point) })?.key,
+                  let id = hoverTracker.hoveredID,
                   let item = store.item(withID: id) else { return event }
             NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
             store.peek(item)
@@ -228,19 +218,55 @@ struct GridCell: View {
     let isLive: Bool
     var selectMode = false
     var cornerRadius: Double = 0
+    var onHoverChange: ((Bool) -> Void)? = nil
     @Environment(LibraryStore.self) private var store
     @State private var accent = SystemAccent.shared
     @State private var image: NSImage?
     @State private var hovering = false
 
     private var radius: Double { isSelected ? max(cornerRadius, 6) : cornerRadius }
+    private var resolvedImage: NSImage? { image ?? ThumbnailService.shared.cachedImage(for: item) }
 
     var body: some View {
+        tileBody
+            .onHover { inside in
+                hovering = inside
+                onHoverChange?(inside)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { store.openViewer(item) }
+            .onTapGesture {
+                let flags = NSEvent.modifierFlags
+                store.select(item, extend: flags.contains(.command) || store.selectMode,
+                             range: flags.contains(.shift))
+            }
+            .onDrag {
+                // Inside the app the payload adds photos to a sidebar album; other apps and Finder get the
+                // file itself (only available for folders on this Mac).
+                let ids = store.selectedIDs.contains(item.id) ? Array(store.selectedIDs) : [item.id]
+                let provider: NSItemProvider
+                if let account = store.account(for: item), account.kind == .local, let root = account.rootPath {
+                    let url = URL(fileURLWithPath: root).appendingPathComponent(item.remoteID)
+                    provider = NSItemProvider(contentsOf: url) ?? NSItemProvider()
+                } else {
+                    provider = NSItemProvider()
+                }
+                provider.registerObject(ids.joined(separator: "\n") as NSString, visibility: .ownProcess)
+                return provider
+            }
+            .contextMenu { cellContextMenu }
+            .help(item.name)
+            .task(id: item.id) { await loadThumbnail() }
+    }
+
+    @ViewBuilder
+    private var tileBody: some View {
+        let displayImage = resolvedImage
         Color.primary.opacity(0.05)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                if let image {
-                    Image(nsImage: image).resizable().scaledToFill().transition(.opacity)
+                if let displayImage {
+                    Image(nsImage: displayImage).resizable().scaledToFill().transition(.opacity)
                 }
             }
             .overlay { badges }
@@ -269,31 +295,12 @@ struct GridCell: View {
                     .opacity(isSelected ? 1 : 0)
             }
             .animation(.press, value: isSelected)
-            .animation(.easeOut(duration: 0.2), value: image != nil)
+            .animation(.easeOut(duration: 0.2), value: displayImage != nil)
             .animation(.easeOut(duration: 0.12), value: hovering)
-            .onHover { hovering = $0 }
-            .contentShape(Rectangle())
-            .onTapGesture(count: 2) { store.openViewer(item) }
-            .onTapGesture {
-                let flags = NSEvent.modifierFlags
-                store.select(item, extend: flags.contains(.command) || store.selectMode,
-                             range: flags.contains(.shift))
-            }
-            .onDrag {
-                // Inside the app the payload adds photos to a sidebar album; other apps and Finder get the
-                // file itself (only available for folders on this Mac).
-                let ids = store.selectedIDs.contains(item.id) ? Array(store.selectedIDs) : [item.id]
-                let provider: NSItemProvider
-                if let account = store.account(for: item), account.kind == .local, let root = account.rootPath {
-                    let url = URL(fileURLWithPath: root).appendingPathComponent(item.remoteID)
-                    provider = NSItemProvider(contentsOf: url) ?? NSItemProvider()
-                } else {
-                    provider = NSItemProvider()
-                }
-                provider.registerObject(ids.joined(separator: "\n") as NSString, visibility: .ownProcess)
-                return provider
-            }
-            .contextMenu {
+    }
+
+    @ViewBuilder
+    private var cellContextMenu: some View {
                 let targets = store.targets(for: item)
                 Button("Open") { store.openViewer(item) }
                 Button("Peek") { store.peek(item) }
@@ -340,9 +347,6 @@ struct GridCell: View {
                 Divider()
                 Button(targets.count > 1 ? "Move \(targets.count) Items to Trash" : "Move to Trash",
                        role: .destructive) { store.requestDelete(targets) }
-            }
-            .help(item.name)
-            .task(id: item.id) { await loadThumbnail() }
     }
 
     /// Small, borderless glyphs: just enough to tell a Live Photo, video or favorite apart.
@@ -369,6 +373,10 @@ struct GridCell: View {
 
     @MainActor
     private func loadThumbnail() async {
+        if let hit = ThumbnailService.shared.cachedImage(for: item) {
+            if image !== hit { image = hit }
+            return
+        }
         image = await ThumbnailService.shared.image(for: item, account: store.account(for: item))
     }
 }

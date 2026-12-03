@@ -471,7 +471,9 @@ struct ViewerView: View {
         }
 
         // Show the (usually cached) thumbnail immediately while the original loads.
-        if let thumb = await ThumbnailService.shared.image(for: item, account: account) {
+        if let hit = ThumbnailService.shared.cachedImage(for: item) {
+            image = hit
+        } else if let thumb = await ThumbnailService.shared.image(for: item, account: account) {
             if !Task.isCancelled, image == nil { image = thumb }
         }
 

@@ -188,6 +188,8 @@ struct DuplicateGroup: Identifiable, Sendable {
 // MARK: - Fast Metadata Finder (Sync Fallback)
 
 enum DuplicateFinder {
+    private static let trailingCopyNumberRegex = try! NSRegularExpression(pattern: #"[ _-]?\(?\d{1,2}\)?$"#)
+
     static func find(_ items: [MediaItem], rule: DuplicateKeepRule = .bestQuality) -> [DuplicateGroup] {
         var parent = Array(0..<items.count)
         func root(_ i: Int) -> Int {
@@ -224,18 +226,20 @@ enum DuplicateFinder {
 
     static func normalizedName(_ name: String) -> String {
         let base = normalizedStem(name)
-        let ext = (name as NSString).pathExtension.lowercased()
+        let ext = MediaTypes.extensionSlice(name).lowercased()
         return ext.isEmpty ? base : "\(base).\(ext)"
     }
 
     static func normalizedStem(_ name: String) -> String {
-        var base = (name as NSString).deletingPathExtension.lowercased()
+        var base = MediaTypes.stemSlice(name).lowercased()
         for suffix in [" copy", " - copy", "_copy", " edited", "-edited"] where base.hasSuffix(suffix) {
             base = String(base.dropLast(suffix.count))
         }
-        if let range = base.range(of: #"[ _-]?\(?\d{1,2}\)?$"#, options: .regularExpression),
-           range.lowerBound != base.startIndex {
-            base = String(base[..<range.lowerBound])
+        let nsRange = NSRange(base.startIndex..<base.endIndex, in: base)
+        if let match = trailingCopyNumberRegex.firstMatch(in: base, range: nsRange),
+           let swiftRange = Range(match.range, in: base),
+           swiftRange.lowerBound != base.startIndex {
+            base = String(base[..<swiftRange.lowerBound])
         }
         return base
     }
@@ -544,7 +548,7 @@ actor DuplicateEngine {
             try? handle.seek(toOffset: tailOffset)
             if let tail = try? handle.read(upToCount: 512 * 1024) { hasher.update(data: tail) }
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return Hashing.hexString(hasher.finalize())
     }
 
     // MARK: Visual Similarity Pass

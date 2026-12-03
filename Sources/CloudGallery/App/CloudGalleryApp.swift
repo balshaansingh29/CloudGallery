@@ -54,6 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            BackupManager.shared.cleanupBeforeTerminate()
+        }
         let sem = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
             await CloudPlaceholderEvictor.shared.evictAllPending()
@@ -168,6 +171,85 @@ struct CloudGalleryApp: App {
                     .keyboardShortcut("=", modifiers: .command)
                 Button("Zoom Out") { store.zoom(by: -30) }
                     .keyboardShortcut("-", modifiers: .command)
+            }
+            CommandMenu("Drive Backup") {
+                let backup = store.backup
+                let pending = backup.diff.pendingActionCount(mirrorDeletions: backup.config.mirrorDeletions)
+
+                Button(driveBackupMenuStatusSummary(backup)) {}
+                    .disabled(true)
+
+                Divider()
+
+                if backup.state == .backingUp {
+                    Button("Pause Backup") { backup.pauseBackup() }
+                        .keyboardShortcut("b", modifiers: [.command, .shift])
+                } else if case .paused(let reason) = backup.state {
+                    Button("Resume Backup") { backup.startOrResumeBackup() }
+                        .keyboardShortcut("b", modifiers: [.command, .shift])
+                        .disabled(reason == .driveDisconnected && !backup.isDriveConnected)
+                } else if backup.hasDestination {
+                    Button(pending > 0 ? "Back Up Changes Now" : "Up to Date") {
+                        backup.startOrResumeBackup()
+                    }
+                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                    .disabled(!backup.isDriveConnected || backup.state == .scanning || pending == 0 || backup.driveInfo?.isWritable == false)
+                } else {
+                    Button("Choose Backup Drive…") { backup.chooseDestination() }
+                        .keyboardShortcut("b", modifiers: [.command, .shift])
+                }
+
+                if backup.hasDestination {
+                    Button("Scan for Changes") { backup.scanForChanges(force: true) }
+                        .disabled(!backup.isDriveConnected || backup.state.isBusy)
+                }
+
+                Divider()
+
+                Button(backup.hasDestination ? "Change Backup Drive…" : "Choose Backup Drive…") {
+                    backup.chooseDestination()
+                }
+                if backup.hasDestination {
+                    Button("Reveal Backup in Finder") { backup.revealInFinder() }
+                        .disabled(!backup.isDriveConnected)
+                }
+
+                Divider()
+
+                Toggle(
+                    "Auto-Back Up New Changes",
+                    isOn: Binding(
+                        get: { backup.config.autoBackupOnChanges },
+                        set: { backup.setAutoBackupOnChanges($0) }
+                    )
+                )
+                Toggle(
+                    "Auto-Resume When Drive Reconnects",
+                    isOn: Binding(
+                        get: { backup.config.autoResumeWhenConnected },
+                        set: { backup.setAutoResumeWhenConnected($0) }
+                    )
+                )
+                Toggle(
+                    "Only Back Up While Charging",
+                    isOn: Binding(
+                        get: { backup.config.onlyWhileCharging },
+                        set: { backup.setOnlyWhileCharging($0) }
+                    )
+                )
+                Toggle(
+                    "Remove Deleted Library Files from Drive",
+                    isOn: Binding(
+                        get: { backup.config.mirrorDeletions },
+                        set: { backup.setMirrorDeletions($0) }
+                    )
+                )
+
+                Divider()
+
+                Button("Open Drive Backup") { store.openDriveBackup() }
+                    .keyboardShortcut("b", modifiers: [.command, .option])
+                Button("Backup Settings…") { store.openBackupSettings() }
             }
         }
 

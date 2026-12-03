@@ -8,6 +8,7 @@ private final class FaceCropCache: @unchecked Sendable {
     private let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
         c.countLimit = 1200
+        c.totalCostLimit = 96 * 1024 * 1024
         return c
     }()
 
@@ -16,7 +17,8 @@ private final class FaceCropCache: @unchecked Sendable {
     }
 
     func store(_ image: NSImage, for key: String) {
-        cache.setObject(image, forKey: key as NSString)
+        let cost = max(1, Int(image.size.width * image.size.height * 4))
+        cache.setObject(image, forKey: key as NSString, cost: cost)
     }
 }
 
@@ -66,8 +68,13 @@ struct FaceCropImage: View {
             return
         }
         guard let item = store.item(withID: itemID) else { return }
-        let account = store.account(for: item)
-        guard let ns = await VideoFrameService.shared.image(for: item, account: account, frameTime: frameTime) else { return }
+        let ns: NSImage?
+        if let hit = VideoFrameService.shared.cachedImage(for: item, frameTime: frameTime) {
+            ns = hit
+        } else {
+            ns = await VideoFrameService.shared.image(for: item, account: store.account(for: item), frameTime: frameTime)
+        }
+        guard let ns else { return }
         if Task.isCancelled { return }
         let rect = faceRect
         let cropped: NSImage? = await Task.detached(priority: .userInitiated) {
@@ -629,6 +636,11 @@ struct PersonCalibrationSheet: View {
         }
     }
 
+    enum DoubtReviewMode: String, CaseIterable, Identifiable {
+        case card, batch
+        var id: String { rawValue }
+    }
+
     private struct CalibrationUndoEntry {
         let person: Person
         let calibration: PersonCalibration
@@ -636,6 +648,8 @@ struct PersonCalibrationSheet: View {
 
     @AppStorage("autoRefreshReferenceAnchors") private var globalAutoRefreshAnchors = true
     @State private var tab: Tab = .doubts
+    @State private var doubtReviewMode: DoubtReviewMode = .card
+    @State private var selectedDoubtIDs: Set<String> = []
     @State private var memberFilter: MemberFilter = .all
     @State private var nameDraft = ""
     @State private var sensitivity = 0.45
@@ -745,6 +759,13 @@ struct PersonCalibrationSheet: View {
         .onChange(of: person?.calibration) {
             if tab == .sensitivity { refreshPreview() }
         }
+        .onChange(of: person?.doubts.map(\.faceID) ?? []) { _, validIDs in
+            let valid = Set(validIDs)
+            selectedDoubtIDs = selectedDoubtIDs.intersection(valid)
+            if validIDs.count <= 1 && doubtReviewMode == .batch {
+                doubtReviewMode = .card
+            }
+        }
         .onKeyPress(.escape) {
             if inspectedFace != nil {
                 withAnimation(.easeOut(duration: 0.16)) { inspectedFace = nil }
@@ -770,7 +791,7 @@ struct PersonCalibrationSheet: View {
                 }
                 return .ignored
             }
-            guard tab == .doubts, let p = person, let doubt = p.doubts.first else {
+            guard tab == .doubts, doubtReviewMode == .card, let p = person, let doubt = p.doubts.first else {
                 return .ignored
             }
             switch ch {
@@ -792,7 +813,7 @@ struct PersonCalibrationSheet: View {
         }
         .onKeyPress(.return) {
             guard !nameFieldFocused, inspectedFace == nil, !showLibraryPicker, !showNewPersonAlert,
-                  tab == .doubts, let p = person, let doubt = p.doubts.first else {
+                  tab == .doubts, doubtReviewMode == .card, let p = person, let doubt = p.doubts.first else {
                 return .ignored
             }
             performConfirm(doubt, for: p)
@@ -800,7 +821,7 @@ struct PersonCalibrationSheet: View {
         }
         .onKeyPress(.space) {
             guard !nameFieldFocused, inspectedFace == nil, !showLibraryPicker, !showNewPersonAlert,
-                  tab == .doubts, let p = person, let doubt = p.doubts.first else {
+                  tab == .doubts, doubtReviewMode == .card, let p = person, let doubt = p.doubts.first else {
                 return .ignored
             }
             performSkip(doubt, for: p)
@@ -828,6 +849,8 @@ struct PersonCalibrationSheet: View {
         includeSideProfiles = p.calibration.includeSideProfiles
         anchorsLocked = p.calibration.anchorsLocked
         dynamicThreshold = p.calibration.isDynamicThresholdEnabled
+        doubtReviewMode = p.doubts.count >= 8 ? .batch : .card
+        selectedDoubtIDs = []
         if store.calibrationStartAtDoubts && !p.doubts.isEmpty {
             tab = .doubts
         } else if p.doubts.isEmpty {
@@ -861,6 +884,33 @@ struct PersonCalibrationSheet: View {
         pushUndo(p)
         inlineZoomed = false
         Task { await store.skipDoubt(doubt.faceID, for: p.id) }
+    }
+
+    private func performConfirmBatch(_ doubts: [DoubtMatch], for p: Person) {
+        let ids = doubts.map(\.faceID)
+        guard !ids.isEmpty else { return }
+        pushUndo(p)
+        selectedDoubtIDs.subtract(ids)
+        inlineZoomed = false
+        Task { await store.confirmFaces(ids, for: p.id) }
+    }
+
+    private func performRejectBatch(_ doubts: [DoubtMatch], for p: Person) {
+        let ids = doubts.map(\.faceID)
+        guard !ids.isEmpty else { return }
+        pushUndo(p)
+        selectedDoubtIDs.subtract(ids)
+        inlineZoomed = false
+        Task { await store.rejectFaces(ids, from: p.id) }
+    }
+
+    private func performSkipBatch(_ doubts: [DoubtMatch], for p: Person) {
+        let ids = doubts.map(\.faceID)
+        guard !ids.isEmpty else { return }
+        pushUndo(p)
+        selectedDoubtIDs.subtract(ids)
+        inlineZoomed = false
+        Task { await store.skipDoubts(ids, for: p.id) }
     }
 
     private func performUndo() {
@@ -1034,50 +1084,84 @@ struct PersonCalibrationSheet: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: Tab 1 — Fast, Keyboard-Driven Doubt Review + Inline Full Photo
+    // MARK: Tab 1 — Fast, Keyboard-Driven Doubt Review + Batch Grid + Inline Full Photo
 
     @ViewBuilder
     private func doubtsView(_ person: Person) -> some View {
-        if let doubt = person.doubts.first {
+        let doubts = person.doubts
+        if let doubt = doubts.first {
             let item = store.item(withID: doubt.itemID)
+            let likelyDoubts = doubts.filter { $0.confidence >= 0.76 && $0.competingPersonID == nil }
+            let useBatchGrid = doubtReviewMode == .batch && doubts.count > 1
+
             VStack(spacing: 14) {
                 HStack(spacing: 10) {
-                    Label("Is this \(displayName)?", systemImage: "person.crop.circle.badge.questionmark")
-                        .font(.title3.weight(.semibold))
+                    Label(
+                        useBatchGrid ? "Review \(doubts.count) matches for \(displayName)" : "Is this \(displayName)?",
+                        systemImage: "person.crop.circle.badge.questionmark"
+                    )
+                    .font(.title3.weight(.semibold))
 
                     Spacer()
 
-                    if let item {
-                        Menu {
-                            Button("Ignore Folder “\(store.folderDisplayName(for: item))”", systemImage: "folder.badge.minus") {
-                                store.ignoreFolder(for: item)
+                    if likelyDoubts.count >= 2 {
+                        Button {
+                            performConfirmBatch(likelyDoubts, for: person)
+                        } label: {
+                            Label("Confirm ≥76% (\(likelyDoubts.count))", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(.green)
+                        .help("Confirm all \(likelyDoubts.count) high-confidence matches with no close competitor")
+                    }
+
+                    if doubts.count > 1 {
+                        Picker("Review Mode", selection: $doubtReviewMode) {
+                            Label("Card", systemImage: "rectangle.portrait").tag(DoubtReviewMode.card)
+                            Label("Grid", systemImage: "square.grid.3x3").tag(DoubtReviewMode.batch)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 112)
+                        .controlSize(.small)
+                        .help("Switch between single-card review and multi-select batch grid")
+                    }
+
+                    if !useBatchGrid {
+                        if let item {
+                            Menu {
+                                Button("Ignore Folder “\(store.folderDisplayName(for: item))”", systemImage: "folder.badge.minus") {
+                                    store.ignoreFolder(for: item)
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.callout)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help("Photo folder options")
+                        }
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isInlineFullPhoto.toggle()
+                                if !isInlineFullPhoto { inlineZoomed = false }
                             }
                         } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.callout)
+                            Label(
+                                isInlineFullPhoto ? "Split View" : "Full Image",
+                                systemImage: isInlineFullPhoto ? "rectangle.split.2x1" : "arrow.up.left.and.arrow.down.right"
+                            )
+                            .font(.caption.weight(.medium))
                         }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .help("Photo folder options")
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Toggle full photo view (F)")
                     }
 
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            isInlineFullPhoto.toggle()
-                            if !isInlineFullPhoto { inlineZoomed = false }
-                        }
-                    } label: {
-                        Label(
-                            isInlineFullPhoto ? "Split View" : "Full Image",
-                            systemImage: isInlineFullPhoto ? "rectangle.split.2x1" : "arrow.up.left.and.arrow.down.right"
-                        )
-                        .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Toggle full photo view (F)")
-
-                    Text("\(person.doubts.count) left")
+                    Text("\(doubts.count) left")
                         .font(.caption.weight(.semibold))
                         .monospacedDigit()
                         .padding(.horizontal, 9)
@@ -1086,236 +1170,240 @@ struct PersonCalibrationSheet: View {
                         .foregroundStyle(.orange)
                 }
 
-                // Visual Stage: either Split (Crop + Context) or Inline Full Image
-                Group {
-                    if isInlineFullPhoto {
-                        ZStack(alignment: .topTrailing) {
-                            ContextPhotoThumbnail(
-                                itemID: doubt.itemID,
-                                highlightRect: inlineShowBox ? doubt.faceRect : nil,
-                                frameTime: doubt.frameTime,
-                                preferHighRes: true,
-                                zoomedToHighlight: inlineZoomed
-                            )
-                            .frame(maxWidth: .infinity, maxHeight: 280)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(Color.primary.opacity(0.12), lineWidth: 1)
-                            )
-                            .contentShape(Rectangle())
-                            .onTapGesture(count: 2) {
-                                withAnimation(.fluid) { inlineZoomed.toggle() }
-                            }
-
-                            HStack(spacing: 6) {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.14)) { inlineShowBox.toggle() }
-                                } label: {
-                                    Label(inlineShowBox ? "Hide Box" : "Show Face",
-                                          systemImage: inlineShowBox ? "viewfinder.circle.fill" : "viewfinder.circle")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(.black.opacity(0.65), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
+                if useBatchGrid {
+                    batchDoubtsGrid(person, doubts: doubts, likelyDoubts: likelyDoubts)
+                } else {
+                    // Visual Stage: either Split (Crop + Context) or Inline Full Image
+                    Group {
+                        if isInlineFullPhoto {
+                            ZStack(alignment: .topTrailing) {
+                                ContextPhotoThumbnail(
+                                    itemID: doubt.itemID,
+                                    highlightRect: inlineShowBox ? doubt.faceRect : nil,
+                                    frameTime: doubt.frameTime,
+                                    preferHighRes: true,
+                                    zoomedToHighlight: inlineZoomed
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: 280)
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                                )
+                                .contentShape(Rectangle())
+                                .onTapGesture(count: 2) {
                                     withAnimation(.fluid) { inlineZoomed.toggle() }
-                                } label: {
-                                    Label(inlineZoomed ? "Fit" : "2× Zoom",
-                                          systemImage: inlineZoomed ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(.black.opacity(0.65), in: Capsule())
                                 }
-                                .buttonStyle(.plain)
 
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.16)) {
-                                        inspectedFace = InspectedFaceContext(
-                                            faceID: doubt.faceID,
-                                            itemID: doubt.itemID,
-                                            faceRect: doubt.faceRect,
-                                            frameTime: doubt.frameTime,
-                                            title: item?.name ?? "Item",
-                                            subtitle: "\(Int((doubt.confidence * 100).rounded()))% match — \(doubt.reason)",
-                                            mode: .doubt(doubt)
-                                        )
+                                HStack(spacing: 6) {
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.14)) { inlineShowBox.toggle() }
+                                    } label: {
+                                        Label(inlineShowBox ? "Hide Box" : "Show Face",
+                                              systemImage: inlineShowBox ? "viewfinder.circle.fill" : "viewfinder.circle")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(.black.opacity(0.65), in: Capsule())
                                     }
-                                } label: {
-                                    Image(systemName: "arrow.up.forward.square")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(6)
-                                        .background(.black.opacity(0.65), in: Circle())
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        withAnimation(.fluid) { inlineZoomed.toggle() }
+                                    } label: {
+                                        Label(inlineZoomed ? "Fit" : "2× Zoom",
+                                              systemImage: inlineZoomed ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(.black.opacity(0.65), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        withAnimation(.easeOut(duration: 0.16)) {
+                                            inspectedFace = InspectedFaceContext(
+                                                faceID: doubt.faceID,
+                                                itemID: doubt.itemID,
+                                                faceRect: doubt.faceRect,
+                                                frameTime: doubt.frameTime,
+                                                title: item?.name ?? "Item",
+                                                subtitle: "\(Int((doubt.confidence * 100).rounded()))% match — \(doubt.reason)",
+                                                mode: .doubt(doubt)
+                                            )
+                                        }
+                                    } label: {
+                                        Image(systemName: "arrow.up.forward.square")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(6)
+                                            .background(.black.opacity(0.65), in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Open Lightbox with All People")
                                 }
-                                .buttonStyle(.plain)
-                                .help("Open Lightbox with All People")
+                                .padding(10)
                             }
-                            .padding(10)
-                        }
-                    } else {
-                        HStack(spacing: 16) {
-                            VStack(spacing: 6) {
-                                FaceCropImage(itemID: doubt.itemID, faceRect: doubt.faceRect, frameTime: doubt.frameTime)
-                                    .frame(width: 220, height: 220)
-                                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .stroke(Color.primary.opacity(0.14), lineWidth: 1)
-                                    )
-                                Text("Detected Face")
+                        } else {
+                            HStack(spacing: 16) {
+                                VStack(spacing: 6) {
+                                    FaceCropImage(itemID: doubt.itemID, faceRect: doubt.faceRect, frameTime: doubt.frameTime)
+                                        .frame(width: 220, height: 220)
+                                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                                .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+                                        )
+                                    Text("Detected Face")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                VStack(spacing: 6) {
+                                    ZStack(alignment: .bottomTrailing) {
+                                        ContextPhotoThumbnail(itemID: doubt.itemID, highlightRect: doubt.faceRect, frameTime: doubt.frameTime, preferHighRes: true)
+                                            .frame(maxWidth: .infinity, maxHeight: 220)
+                                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                    .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+                                            )
+
+                                        Label("Full Image", systemImage: "arrow.up.left.and.arrow.down.right")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(.black.opacity(0.68), in: Capsule())
+                                            .padding(10)
+                                    }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        withAnimation(.easeOut(duration: 0.16)) {
+                                            inspectedFace = InspectedFaceContext(
+                                                faceID: doubt.faceID,
+                                                itemID: doubt.itemID,
+                                                faceRect: doubt.faceRect,
+                                                frameTime: doubt.frameTime,
+                                                title: item?.name ?? "Item",
+                                                subtitle: "\(Int((doubt.confidence * 100).rounded()))% match — \(doubt.reason)",
+                                                mode: .doubt(doubt)
+                                            )
+                                        }
+                                    }
+                                    .help("Click to view full image & all detected people")
+
+                                    HStack {
+                                        Text(item?.name ?? "Item")
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        if let date = item?.date {
+                                            Text("• \(date.formatted(date: .abbreviated, time: .omitted))")
+                                        }
+                                        if let ft = doubt.frameTime {
+                                            Text("• Video \(formatVideoTimestamp(ft))")
+                                        } else if item?.kind == .video {
+                                            Text("• Video")
+                                        }
+                                    }
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                            }
-
-                            VStack(spacing: 6) {
-                                ZStack(alignment: .bottomTrailing) {
-                                    ContextPhotoThumbnail(itemID: doubt.itemID, highlightRect: doubt.faceRect, frameTime: doubt.frameTime, preferHighRes: true)
-                                        .frame(maxWidth: .infinity, maxHeight: 220)
-                                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                .stroke(Color.primary.opacity(0.12), lineWidth: 1)
-                                        )
-
-                                    Label("Full Image", systemImage: "arrow.up.left.and.arrow.down.right")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
-                                        .background(.black.opacity(0.68), in: Capsule())
-                                        .padding(10)
-                                }
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    withAnimation(.easeOut(duration: 0.16)) {
-                                        inspectedFace = InspectedFaceContext(
-                                            faceID: doubt.faceID,
-                                            itemID: doubt.itemID,
-                                            faceRect: doubt.faceRect,
-                                            frameTime: doubt.frameTime,
-                                            title: item?.name ?? "Item",
-                                            subtitle: "\(Int((doubt.confidence * 100).rounded()))% match — \(doubt.reason)",
-                                            mode: .doubt(doubt)
-                                        )
-                                    }
-                                }
-                                .help("Click to view full image & all detected people")
-
-                                HStack {
-                                    Text(item?.name ?? "Item")
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    if let date = item?.date {
-                                        Text("• \(date.formatted(date: .abbreviated, time: .omitted))")
-                                    }
-                                    if let ft = doubt.frameTime {
-                                        Text("• Video \(formatVideoTimestamp(ft))")
-                                    } else if item?.kind == .video {
-                                        Text("• Video")
-                                    }
-                                }
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-                .id(doubt.faceID)
-                .transition(.opacity)
-
-                // Confidence & reason pill bar
-                HStack(spacing: 12) {
-                    ProgressView(value: doubt.confidence)
-                        .frame(width: 100)
-                        .tint(doubt.confidence >= 0.70 ? .green : .orange)
-                    Text("\(Int((doubt.confidence * 100).rounded()))% match")
-                        .font(.callout.weight(.semibold))
-                        .monospacedDigit()
-                    Text("— \(doubt.reason)")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                    Text(doubt.isCurrentlyInGroup ? "Currently in \(displayName)" : "Suggested addition")
-                        .font(.caption)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.primary.opacity(0.07), in: Capsule())
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-
-                // Modern keyboard-accelerated action bar
-                HStack(spacing: 10) {
-                    Button(role: .destructive) {
-                        performReject(doubt, for: person)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "xmark")
-                            Text("Not \(displayName)")
-                            keycap("N")
-                        }
-                        .frame(minWidth: 132)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-
-                    Menu {
-                        let others = store.people.filter { $0.id != person.id }
-                        if !others.isEmpty {
-                            ForEach(others.prefix(20)) { other in
-                                Button(store.displayName(other)) {
-                                    pushUndo(person)
-                                    Task { await store.reassignFace(doubt.faceID, from: person.id, to: other.id) }
                                 }
                             }
-                            Divider()
-                        }
-                        Button("New Person…") {
-                            newPersonName = ""
-                            pendingNewPersonFaceID = doubt.faceID
-                            showNewPersonAlert = true
-                        }
-                    } label: {
-                        Label("Someone Else", systemImage: "person.2")
-                    }
-                    .menuStyle(.borderedButton)
-                    .controlSize(.large)
-
-                    Button {
-                        performSkip(doubt, for: person)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text("Skip")
-                            keycap("Space")
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    .id(doubt.faceID)
+                    .transition(.opacity)
 
-                    Spacer()
-
-                    Button {
-                        performConfirm(doubt, for: person)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark")
-                            Text("Yes, It's \(displayName)")
-                            keycap("Y")
-                        }
-                        .frame(minWidth: 165)
+                    // Confidence & reason pill bar
+                    HStack(spacing: 12) {
+                        ProgressView(value: doubt.confidence)
+                            .frame(width: 100)
+                            .tint(doubt.confidence >= 0.70 ? .green : .orange)
+                        Text("\(Int((doubt.confidence * 100).rounded()))% match")
+                            .font(.callout.weight(.semibold))
+                            .monospacedDigit()
+                        Text("— \(doubt.reason)")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(doubt.isCurrentlyInGroup ? "Currently in \(displayName)" : "Suggested addition")
+                            .font(.caption)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                            .foregroundStyle(.secondary)
                     }
-                    .prominentGlassButton()
-                    .controlSize(.large)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                    // Modern keyboard-accelerated action bar
+                    HStack(spacing: 10) {
+                        Button(role: .destructive) {
+                            performReject(doubt, for: person)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "xmark")
+                                Text("Not \(displayName)")
+                                keycap("N")
+                            }
+                            .frame(minWidth: 132)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+
+                        Menu {
+                            let others = store.people.filter { $0.id != person.id }
+                            if !others.isEmpty {
+                                ForEach(others.prefix(20)) { other in
+                                    Button(store.displayName(other)) {
+                                        pushUndo(person)
+                                        Task { await store.reassignFace(doubt.faceID, from: person.id, to: other.id) }
+                                    }
+                                }
+                                Divider()
+                            }
+                            Button("New Person…") {
+                                newPersonName = ""
+                                pendingNewPersonFaceID = doubt.faceID
+                                showNewPersonAlert = true
+                            }
+                        } label: {
+                            Label("Someone Else", systemImage: "person.2")
+                        }
+                        .menuStyle(.borderedButton)
+                        .controlSize(.large)
+
+                        Button {
+                            performSkip(doubt, for: person)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text("Skip")
+                                keycap("Space")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+
+                        Spacer()
+
+                        Button {
+                            performConfirm(doubt, for: person)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark")
+                                Text("Yes, It's \(displayName)")
+                                keycap("Y")
+                            }
+                            .frame(minWidth: 165)
+                        }
+                        .prominentGlassButton()
+                        .controlSize(.large)
+                    }
                 }
             }
             .padding(20)
@@ -1347,6 +1435,120 @@ struct PersonCalibrationSheet: View {
                 }
             }
             .padding(32)
+        }
+    }
+
+    @ViewBuilder
+    private func batchDoubtsGrid(_ person: Person, doubts: [DoubtMatch], likelyDoubts: [DoubtMatch]) -> some View {
+        let selectedDoubts = doubts.filter { selectedDoubtIDs.contains($0.faceID) }
+
+        VStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Button("Select All") {
+                    selectedDoubtIDs = Set(doubts.map(\.faceID))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if !likelyDoubts.isEmpty {
+                    Button("Select ≥76% (\(likelyDoubts.count))") {
+                        selectedDoubtIDs = Set(likelyDoubts.map(\.faceID))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if !selectedDoubtIDs.isEmpty {
+                    Button("Clear") {
+                        selectedDoubtIDs.removeAll()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Spacer()
+
+                Text(selectedDoubtIDs.isEmpty ? "Click faces to select" : "\(selectedDoubtIDs.count) selected")
+                    .font(.caption.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(selectedDoubtIDs.isEmpty ? Color.secondary : accent.color)
+            }
+
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 112, maximum: 132), spacing: 12)], spacing: 12) {
+                    ForEach(doubts) { doubt in
+                        let isSelected = selectedDoubtIDs.contains(doubt.faceID)
+                        let item = store.item(withID: doubt.itemID)
+                        BatchDoubtFaceTile(
+                            doubt: doubt,
+                            displayName: displayName,
+                            isSelected: isSelected,
+                            accentColor: accent.color,
+                            onToggleSelect: {
+                                if isSelected {
+                                    selectedDoubtIDs.remove(doubt.faceID)
+                                } else {
+                                    selectedDoubtIDs.insert(doubt.faceID)
+                                }
+                            },
+                            onConfirmSingle: {
+                                performConfirm(doubt, for: person)
+                            },
+                            onRejectSingle: {
+                                performReject(doubt, for: person)
+                            },
+                            onSkipSingle: {
+                                performSkip(doubt, for: person)
+                            },
+                            onInspectFull: {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    inspectedFace = InspectedFaceContext(
+                                        faceID: doubt.faceID,
+                                        itemID: doubt.itemID,
+                                        faceRect: doubt.faceRect,
+                                        frameTime: doubt.frameTime,
+                                        title: item?.name ?? "Item",
+                                        subtitle: "\(Int((doubt.confidence * 100).rounded()))% match — \(doubt.reason)",
+                                        mode: .doubt(doubt)
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            HStack(spacing: 10) {
+                Button(role: .destructive) {
+                    performRejectBatch(selectedDoubts, for: person)
+                } label: {
+                    Label("Reject Selected (\(selectedDoubts.count))", systemImage: "xmark")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(selectedDoubts.isEmpty)
+
+                Button {
+                    performSkipBatch(selectedDoubts, for: person)
+                } label: {
+                    Text("Skip Selected")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(selectedDoubts.isEmpty)
+
+                Spacer()
+
+                Button {
+                    performConfirmBatch(selectedDoubts, for: person)
+                } label: {
+                    Label("Confirm Selected (\(selectedDoubts.count))", systemImage: "checkmark")
+                }
+                .prominentGlassButton()
+                .controlSize(.large)
+                .disabled(selectedDoubts.isEmpty)
+            }
         }
     }
 
@@ -1684,9 +1886,13 @@ struct PersonCalibrationSheet: View {
 
     private func footer(_ person: Person) -> some View {
         HStack {
-            Text("Tip: Press Y (Yes), N (Not), Space (Skip), or F (Full Photo) while reviewing doubts.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Text(
+                (tab == .doubts && doubtReviewMode == .batch && person.doubts.count > 1)
+                    ? "Tip: Click faces to select, hover to inspect full photo, or use Confirm ≥76% to approve likely matches."
+                    : "Tip: Press Y (Yes), N (Not), Space (Skip), or F (Full Photo) while reviewing doubts."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
             Spacer()
             if tab == .sensitivity {
                 Button("Save & Apply") {
@@ -1746,6 +1952,120 @@ struct PersonCalibrationSheet: View {
             if !Task.isCancelled {
                 previewCounts = (matched: counts.matchedCount, doubt: counts.doubtCount, effectiveAccept: counts.effectiveAccept, adjustment: counts.adjustment)
             }
+        }
+    }
+}
+
+// MARK: - Batch Doubt Face Tile
+
+private struct BatchDoubtFaceTile: View {
+    let doubt: DoubtMatch
+    let displayName: String
+    let isSelected: Bool
+    let accentColor: Color
+    let onToggleSelect: () -> Void
+    let onConfirmSingle: () -> Void
+    let onRejectSingle: () -> Void
+    let onSkipSingle: () -> Void
+    let onInspectFull: () -> Void
+
+    @Environment(LibraryStore.self) private var store
+    @State private var hovering = false
+
+    private var isVideo: Bool {
+        doubt.frameTime != nil || store.item(withID: doubt.itemID)?.kind == .video
+    }
+
+    var body: some View {
+        let pct = Int((doubt.confidence * 100).rounded())
+        ZStack {
+            FaceCropImage(itemID: doubt.itemID, faceRect: doubt.faceRect, frameTime: doubt.frameTime)
+                .frame(width: 112, height: 112)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(isSelected ? accentColor.opacity(0.18) : .clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            isSelected ? accentColor : (hovering ? Color.primary.opacity(0.32) : Color.primary.opacity(0.12)),
+                            lineWidth: isSelected ? 2.5 : 1
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .onTapGesture { onToggleSelect() }
+
+            VStack {
+                HStack {
+                    Button(action: onToggleSelect) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(isSelected ? accentColor : .white.opacity(0.9))
+                            .padding(3)
+                            .background(.black.opacity(isSelected ? 0.72 : 0.45), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    if hovering {
+                        Button(action: onInspectFull) {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(5)
+                                .background(.black.opacity(0.65), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("View Full Image")
+                    } else if isVideo {
+                        Image(systemName: "video.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(5)
+                            .background(.black.opacity(0.55), in: Circle())
+                            .allowsHitTesting(false)
+                    }
+                }
+                Spacer()
+                HStack(spacing: 4) {
+                    Text("\(pct)%")
+                        .font(.caption2.weight(.bold))
+                        .monospacedDigit()
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            (doubt.confidence >= 0.76 ? Color.green : Color.orange).opacity(0.90),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(.white)
+
+                    Spacer()
+
+                    if doubt.competingPersonID != nil {
+                        Image(systemName: "person.2.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.white)
+                            .padding(4)
+                            .background(Color.orange.opacity(0.85), in: Circle())
+                            .help("Has a close competing person match")
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+            .padding(6)
+        }
+        .frame(width: 112, height: 112)
+        .onHover { hovering = $0 }
+        .help("\(pct)% match — \(doubt.reason)")
+        .contextMenu {
+            Button("View Full Image", action: onInspectFull)
+            Divider()
+            Button("Yes, It's \(displayName)", action: onConfirmSingle)
+            Button("Skip", action: onSkipSingle)
+            Divider()
+            Button("Not \(displayName)", role: .destructive, action: onRejectSingle)
         }
     }
 }

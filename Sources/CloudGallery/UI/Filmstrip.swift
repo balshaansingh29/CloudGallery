@@ -44,10 +44,11 @@ private struct FilmstripCell: View {
     @State private var image: NSImage?
 
     var body: some View {
+        let displayImage = image ?? ThumbnailService.shared.cachedImage(for: item)
         ZStack {
             Rectangle().fill(.white.opacity(0.08))
-            if let image {
-                Image(nsImage: image).resizable().scaledToFill()
+            if let displayImage {
+                Image(nsImage: displayImage).resizable().scaledToFill()
             }
             if item.kind == .video {
                 Image(systemName: "play.fill").font(.caption2).foregroundStyle(.white.opacity(0.85))
@@ -64,6 +65,10 @@ private struct FilmstripCell: View {
         .animation(.fluid, value: isCurrent)
         .contentShape(Rectangle())
         .task(id: item.id) {
+            if let hit = ThumbnailService.shared.cachedImage(for: item) {
+                if image !== hit { image = hit }
+                return
+            }
             image = await ThumbnailService.shared.image(for: item, account: store.account(for: item))
         }
     }

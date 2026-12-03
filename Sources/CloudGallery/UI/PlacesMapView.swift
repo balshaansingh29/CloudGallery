@@ -95,10 +95,11 @@ private struct ClusterPin: View {
     @State private var image: NSImage?
 
     var body: some View {
+        let displayImage = image ?? ThumbnailService.shared.cachedImage(for: first)
         ZStack(alignment: .topTrailing) {
             ZStack {
                 Rectangle().fill(.thinMaterial)
-                if let image { Image(nsImage: image).resizable().scaledToFill() }
+                if let displayImage { Image(nsImage: displayImage).resizable().scaledToFill() }
             }
             .frame(width: 54, height: 54)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -115,6 +116,10 @@ private struct ClusterPin: View {
             }
         }
         .task(id: first.id) {
+            if let hit = ThumbnailService.shared.cachedImage(for: first) {
+                if image !== hit { image = hit }
+                return
+            }
             image = await ThumbnailService.shared.image(for: first, account: account)
         }
     }

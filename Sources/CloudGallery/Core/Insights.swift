@@ -262,7 +262,7 @@ final class FaceIdentityEmbedder: @unchecked Sendable {
            let v2 = Self.runModel(model: model, aligned: alignedFlip),
            v1.count == v2.count {
             var sum = [Float](repeating: 0, count: v1.count)
-            for i in 0..<v1.count { sum[i] = v1[i] + v2[i] }
+            vDSP_vadd(v1, 1, v2, 1, &sum, 1, vDSP_Length(v1.count))
             if let norm = InsightsEngine.l2Normalize(sum) { return norm }
         }
         return v1
@@ -284,8 +284,20 @@ final class FaceIdentityEmbedder: @unchecked Sendable {
         let count = arr.count
         guard count > 0 else { return nil }
         var vec = [Float](repeating: 0, count: count)
-        for i in 0..<count {
-            vec[i] = arr[i].floatValue
+        let shape = arr.shape
+        let strides = arr.strides
+        let isContiguousFloat32 = arr.dataType == .float32
+            && strides.last?.intValue == 1
+            && (shape.count == 1 || shape.dropLast().allSatisfy { $0.intValue == 1 })
+        if isContiguousFloat32 {
+            let src = arr.dataPointer.assumingMemoryBound(to: Float.self)
+            vec.withUnsafeMutableBufferPointer { dst in
+                dst.baseAddress?.update(from: src, count: count)
+            }
+        } else {
+            for i in 0..<count {
+                vec[i] = arr[i].floatValue
+            }
         }
         return InsightsEngine.l2Normalize(vec)
     }
@@ -517,6 +529,7 @@ actor InsightsEngine {
         let betterCount: Int
         let hasCloseCompetitor: Bool
         let competingMargin: Float
+        let competingDist: Float
     }
 
     private struct CalibrationPreviewCache {
@@ -1679,11 +1692,18 @@ actor InsightsEngine {
         guard let dim = faces.first?.featureVec?.count, dim > 0 else { return nil }
         var sum = [Float](repeating: 0, count: dim)
         var used = 0
-        for (i, f) in faces.enumerated() {
-            guard let v = f.featureVec, v.count == dim else { continue }
-            let w = i < weights.count ? weights[i] : 1.0
-            for j in 0..<dim { sum[j] += v[j] * w }
-            used += 1
+        let n = vDSP_Length(dim)
+        sum.withUnsafeMutableBufferPointer { dst in
+            guard let dstBase = dst.baseAddress else { return }
+            for (i, f) in faces.enumerated() {
+                guard let v = f.featureVec, v.count == dim else { continue }
+                var w = i < weights.count ? weights[i] : 1.0
+                v.withUnsafeBufferPointer { src in
+                    guard let srcBase = src.baseAddress else { return }
+                    vDSP_vsma(srcBase, 1, &w, dstBase, 1, dstBase, 1, n)
+                }
+                used += 1
+            }
         }
         guard used > 0 else { return nil }
         return l2Normalize(sum)
@@ -1756,16 +1776,29 @@ actor InsightsEngine {
         nearestProtoDist: Float,
         competingID: String?,
         competingMargin: Float = 0,
+        competingDist: Float = Float.greatestFiniteMagnitude,
         minRejDist: Float,
         quality: Float,
         minPx: Float
     ) -> Bool {
-        if competingID != nil && (distance > 0.24 || competingMargin < 0.022) { return true }
-        if minRejDist < min(acceptT + 0.035, distance + 0.085) && (distance > 0.25 || minRejDist < distance + 0.045) {
+        if competingID != nil {
+            let closeRace = competingMargin < 0.018
+            let weakAnchorRace = distance > acceptT - 0.055
+                && nearestProtoDist > 0.30
+                && competingDist <= acceptT + 0.025
+                && competingMargin < 0.032
+            if closeRace || weakAnchorRace {
+                return true
+            }
+        }
+        if minRejDist < min(acceptT + 0.018, distance + 0.048)
+            && (nearestProtoDist > minRejDist - 0.045 || distance > acceptT - 0.040) {
             return true
         }
-        if (quality < 0.13 || minPx < 28) && distance > acceptT - 0.055 && nearestProtoDist > 0.24 { return true }
-        return distance > acceptT - 0.014 && nearestProtoDist > acceptT - 0.045
+        if (quality < 0.12 || minPx < 26) && distance > acceptT - 0.050 && nearestProtoDist > 0.28 {
+            return true
+        }
+        return distance > acceptT - 0.010 && nearestProtoDist > min(acceptT - 0.048, 0.40)
     }
 
     private static func confidencePercent(distance: Float, threshold: Float) -> Double {
@@ -1833,6 +1866,7 @@ actor InsightsEngine {
         knownSpecs: [(id: String, confirmedIDs: Set<String>, rejectedIDs: Set<String>)]
     ) -> [Float]? {
         let dim = 128
+        let vLen = vDSP_Length(dim)
         var withinVar = [Float](repeating: 0, count: dim)
         var withinSampleCount = 0
         var withinWeightSum: Float = 0
@@ -1841,6 +1875,30 @@ actor InsightsEngine {
         var betweenVar = [Float](repeating: 0, count: dim)
         var betweenWeightSum: Float = 0
         var betweenEventCount = 0
+        var diffScratch = [Float](repeating: 0, count: dim)
+
+        func addWeightedSum(_ v: [Float], weight: Float, into sum: inout [Float]) {
+            var w = weight
+            v.withUnsafeBufferPointer { src in
+                sum.withUnsafeMutableBufferPointer { dst in
+                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                    vDSP_vsma(s, 1, &w, d, 1, d, 1, vLen)
+                }
+            }
+        }
+
+        func addWeightedSqDiff(_ a: [Float], _ b: [Float], weight: Float, into acc: inout [Float]) {
+            var w = weight
+            diffScratch.withUnsafeMutableBufferPointer { scratch in
+                guard let sb = scratch.baseAddress else { return }
+                vDSP_vsub(b, 1, a, 1, sb, 1, vLen)
+                vDSP_vsq(sb, 1, sb, 1, vLen)
+                acc.withUnsafeMutableBufferPointer { dst in
+                    guard let db = dst.baseAddress else { return }
+                    vDSP_vsma(sb, 1, &w, db, 1, db, 1, vLen)
+                }
+            }
+        }
 
         for spec in knownSpecs {
             let posFaces = spec.confirmedIDs.compactMap { rawFacesByID[$0] }.filter { ($0.featureVec?.count ?? 0) == dim }
@@ -1852,8 +1910,7 @@ actor InsightsEngine {
             for (idx, f) in posFaces.enumerated() {
                 guard let v = f.featureVec else { continue }
                 vecs.append(v)
-                let w = bw[idx]
-                for k in 0..<dim { sum[k] += v[k] * w }
+                addWeightedSum(v, weight: bw[idx], into: &sum)
             }
             guard let cent = l2Normalize(sum) else { continue }
             centroids.append((spec.id, cent))
@@ -1863,10 +1920,7 @@ actor InsightsEngine {
                 for (idx, f) in posFaces.enumerated() {
                     guard let v = f.featureVec else { continue }
                     let w = bw[idx]
-                    for k in 0..<dim {
-                        let diff = v[k] - cent[k]
-                        withinVar[k] += diff * diff * w
-                    }
+                    addWeightedSqDiff(v, cent, weight: w, into: &withinVar)
                     withinWeightSum += w
                     withinSampleCount += 1
                 }
@@ -1878,10 +1932,7 @@ actor InsightsEngine {
                 let d = cosineDistance(rv, cent)
                 if d < 0.66 {
                     let w: Float = d < 0.52 ? 1.6 : 1.0
-                    for k in 0..<dim {
-                        let diff = rv[k] - cent[k]
-                        betweenVar[k] += diff * diff * w
-                    }
+                    addWeightedSqDiff(rv, cent, weight: w, into: &betweenVar)
                     betweenWeightSum += w
                     betweenEventCount += 1
                 }
@@ -1895,10 +1946,7 @@ actor InsightsEngine {
                     let d = cosineDistance(centroids[i].cent, centroids[j].cent)
                     if d < 0.78 {
                         let w: Float = d < 0.58 ? 1.6 : 1.0
-                        for k in 0..<dim {
-                            let diff = centroids[i].cent[k] - centroids[j].cent[k]
-                            betweenVar[k] += diff * diff * w
-                        }
+                        addWeightedSqDiff(centroids[i].cent, centroids[j].cent, weight: w, into: &betweenVar)
                         betweenWeightSum += w
                         betweenEventCount += 1
                     }
@@ -1919,10 +1967,7 @@ actor InsightsEngine {
                     }
                     if let hardNeg = bestOtherVec {
                         let w: Float = 1.15
-                        for k in 0..<dim {
-                            let diff = hardNeg[k] - cent[k]
-                            betweenVar[k] += diff * diff * w
-                        }
+                        addWeightedSqDiff(hardNeg, cent, weight: w, into: &betweenVar)
                         betweenWeightSum += w
                         betweenEventCount += 1
                     }
@@ -2089,27 +2134,35 @@ actor InsightsEngine {
         guard let initialCent = weightedCentroid(faces: anchorFaces, weights: baseWeights) else { return nil }
 
         let dim = initialCent.count
+        let vLen = vDSP_Length(dim)
         var posSum = [Float](repeating: 0, count: dim)
         var faceWeights: [String: Float] = [:]
+        faceWeights.reserveCapacity(anchorFaces.count)
         var used = 0
 
-        for (idx, f) in anchorFaces.enumerated() {
-            guard let fv = f.featureVec, fv.count == dim else { continue }
-            var w = baseWeights[idx]
-            if confirmedSet.contains(f.id) {
-                let d = cosineDistance(fv, initialCent)
-                if d > 0.22 {
-                    w += min(1.05, (d - 0.22) * 3.0) * bWeights[idx]
+        posSum.withUnsafeMutableBufferPointer { dst in
+            guard let dstBase = dst.baseAddress else { return }
+            for (idx, f) in anchorFaces.enumerated() {
+                guard let fv = f.featureVec, fv.count == dim else { continue }
+                var w = baseWeights[idx]
+                if confirmedSet.contains(f.id) {
+                    let d = cosineDistance(fv, initialCent)
+                    if d > 0.22 {
+                        w += min(1.05, (d - 0.22) * 3.0) * bWeights[idx]
+                    }
                 }
+                faceWeights[f.id] = w
+                fv.withUnsafeBufferPointer { src in
+                    guard let srcBase = src.baseAddress else { return }
+                    vDSP_vsma(srcBase, 1, &w, dstBase, 1, dstBase, 1, vLen)
+                }
+                used += 1
             }
-            faceWeights[f.id] = w
-            for k in 0..<dim { posSum[k] += fv[k] * w }
-            used += 1
         }
         guard used > 0, let mu0 = l2Normalize(posSum) else { return nil }
 
         var sumNormSq: Float = 0
-        for v in posSum { sumNormSq += v * v }
+        vDSP_svesq(posSum, 1, &sumNormSq, vLen)
         let posSumNorm = sqrt(sumNormSq)
 
         var mu = mu0
@@ -2126,21 +2179,30 @@ actor InsightsEngine {
             for _ in 0..<5 {
                 var next = mu
                 var pushed = false
-                for r in rejectedFaces {
-                    guard let rv = r.featureVec, rv.count == dim else { continue }
-                    let d = cosineDistance(rv, mu)
-                    if d < 0.59 {
-                        let step = 0.20 * (0.59 - d)
-                        for k in 0..<dim { next[k] -= step * rv[k] }
-                        pushed = true
+                next.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    for r in rejectedFaces {
+                        guard let rv = r.featureVec, rv.count == dim else { continue }
+                        let d = cosineDistance(rv, mu)
+                        if d < 0.59 {
+                            var step = -0.20 * (0.59 - d)
+                            rv.withUnsafeBufferPointer { src in
+                                guard let srcBase = src.baseAddress else { return }
+                                vDSP_vsma(srcBase, 1, &step, dstBase, 1, dstBase, 1, vLen)
+                            }
+                            pushed = true
+                        }
                     }
-                }
-                for cv in competingCentroids where cv.count == dim {
-                    let d = cosineDistance(cv, mu)
-                    if d < 0.54 {
-                        let step = 0.08 * (0.54 - d)
-                        for k in 0..<dim { next[k] -= step * cv[k] }
-                        pushed = true
+                    for cv in competingCentroids where cv.count == dim {
+                        let d = cosineDistance(cv, mu)
+                        if d < 0.54 {
+                            var step = -0.08 * (0.54 - d)
+                            cv.withUnsafeBufferPointer { src in
+                                guard let srcBase = src.baseAddress else { return }
+                                vDSP_vsma(srcBase, 1, &step, dstBase, 1, dstBase, 1, vLen)
+                            }
+                            pushed = true
+                        }
                     }
                 }
                 guard pushed, let normalized = l2Normalize(next) else { break }
@@ -2154,7 +2216,12 @@ actor InsightsEngine {
 
         var negDelta = [Float](repeating: 0, count: dim)
         if posSumNorm > 1e-6 {
-            for k in 0..<dim { negDelta[k] = (mu[k] - mu0[k]) * posSumNorm }
+            var scale = posSumNorm
+            vDSP_vsub(mu0, 1, mu, 1, &negDelta, 1, vLen)
+            negDelta.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                vDSP_vsmul(base, 1, &scale, base, 1, vLen)
+            }
         }
         return TrainedCentroid(centroid: mu, posSum: posSum, negDelta: negDelta, faceWeights: faceWeights)
     }
@@ -2356,6 +2423,7 @@ actor InsightsEngine {
         }
 
         // Hop 1: high-confidence direct matches around ANY seed anchor (multi-modal, not diluted by global centroid).
+        let smallSeedSet = seedAnchors.count <= 6
         var hop1Candidates: [(face: FaceRecord, dist: Float)] = []
         for f in space.faces {
             guard !allSeedIDs.contains(f.id),
@@ -2367,9 +2435,11 @@ actor InsightsEngine {
                   let fv = f.featureVec else { continue }
 
             let bestSeedD = minDist(fv, to: seedVecs)
-            guard bestSeedD <= 0.425 else { continue }
+            let q = f.quality ?? 0.4
             let yaw = abs(f.yaw ?? 0)
-            guard yaw < 0.85 || bestSeedD <= 0.375 else { continue }
+            let hop1Max: Float = (smallSeedSet && q >= 0.18 && yaw < 0.78) ? 0.440 : 0.428
+            guard bestSeedD <= hop1Max else { continue }
+            guard yaw < 0.85 || bestSeedD <= 0.380 else { continue }
 
             let minRej = minDist(fv, to: rejectedVecs)
             if minRej < Float.greatestFiniteMagnitude {
@@ -2378,13 +2448,14 @@ actor InsightsEngine {
             }
             let minOther = minDist(fv, to: otherSeedVecs)
             if minOther < Float.greatestFiniteMagnitude {
-                guard bestSeedD + 0.060 < minOther else { continue }
+                let compMargin: Float = smallSeedSet ? 0.072 : 0.060
+                guard bestSeedD + compMargin < minOther else { continue }
             }
             hop1Candidates.append((f, bestSeedD))
         }
 
         hop1Candidates.sort { $0.dist < $1.dist }
-        let round1Cap = max(20, min(68, 28 + seedAnchors.count * 2 + rejectedFaces.count * 2))
+        let round1Cap = max(24, min(84, 32 + seedAnchors.count * 2 + rejectedFaces.count * 2))
         var round1: [FaceRecord] = []
         round1.reserveCapacity(round1Cap)
         for cand in hop1Candidates {
@@ -2392,7 +2463,7 @@ actor InsightsEngine {
             if claimedFrames.contains(fkey) { continue }
             if round1.count >= 12, let fv = cand.face.featureVec {
                 let minToRound1 = minDist(fv, to: round1.compactMap(\.featureVec))
-                if minToRound1 < 0.09 { continue }
+                if minToRound1 < 0.075 { continue }
             }
             round1.append(cand.face)
             pickedIDs.insert(cand.face.id)
@@ -2424,8 +2495,8 @@ actor InsightsEngine {
                         second1 = d
                     }
                 }
-                guard best1 <= 0.375 else { continue }
-                let corroborated = second1 <= 0.470 || (best1 <= 0.325 && abs(f.yaw ?? 0) < 0.65)
+                guard best1 <= 0.385 else { continue }
+                let corroborated = second1 <= 0.475 || (best1 <= 0.335 && abs(f.yaw ?? 0) < 0.65)
                 guard corroborated else { continue }
 
                 let minRej = minDist(fv, to: rejectedVecs)
@@ -2441,7 +2512,7 @@ actor InsightsEngine {
         }
 
         hop2Candidates.sort { $0.dist < $1.dist }
-        let round2Cap = max(12, min(40, 18 + seedAnchors.count + rejectedFaces.count))
+        let round2Cap = max(16, min(48, 22 + seedAnchors.count + rejectedFaces.count))
         var round2: [FaceRecord] = []
         round2.reserveCapacity(round2Cap)
         for cand in hop2Candidates {
@@ -2449,7 +2520,7 @@ actor InsightsEngine {
             if claimedFrames.contains(fkey) { continue }
             if round2.count >= 10, let fv = cand.face.featureVec {
                 let minToRound2 = minDist(fv, to: round2.compactMap(\.featureVec))
-                if minToRound2 < 0.09 { continue }
+                if minToRound2 < 0.075 { continue }
             }
             round2.append(cand.face)
             pickedIDs.insert(cand.face.id)
@@ -2543,9 +2614,9 @@ actor InsightsEngine {
             maxRef = 16
         }
 
-        let maxProtos = max(8, min(48, Int((24.0 + demand * 22.0).rounded())))
-        let maxConfirmed = max(24, min(192, Int((96.0 + demand * 88.0).rounded())))
-        let maxModes = max(3, min(14, Int((8.0 + demand * 5.5).rounded())))
+        let maxProtos = max(10, min(56, Int((28.0 + demand * 24.0).rounded())))
+        let maxConfirmed = max(32, min(256, Int((112.0 + demand * 110.0).rounded())))
+        let maxModes = max(3, min(16, Int((8.0 + demand * 6.0).rounded())))
         let diversityScore = min(1.0, max(0.0, Double((demand + 0.50) / 1.50)))
 
         let reason: String
@@ -2697,6 +2768,9 @@ actor InsightsEngine {
             var posEntries: [(value: Float, weight: Float)] = []
             posEntries.reserveCapacity(confAnchorFaces.count)
             let dim = centF.count
+            let vLen = vDSP_Length(dim)
+            var baseSum = [Float](repeating: 0, count: dim)
+            vDSP_vadd(trained.posSum, 1, trained.negDelta, 1, &baseSum, 1, vLen)
             var looBuf = [Float](repeating: 0, count: dim)
 
             for (idx, f) in confAnchorFaces.enumerated() {
@@ -2706,9 +2780,8 @@ actor InsightsEngine {
                 if confAnchorFaces.count >= 3,
                    let fv = f.featureVec, fv.count == dim,
                    let wf = trained.faceWeights[f.id] {
-                    for k in 0..<dim {
-                        looBuf[k] = trained.posSum[k] - wf * fv[k] + trained.negDelta[k]
-                    }
+                    var negW = -wf
+                    vDSP_vsma(fv, 1, &negW, baseSum, 1, &looBuf, 1, vLen)
                     if let normalized = Self.l2Normalize(looBuf) {
                         looCent = normalized
                     }
@@ -3016,24 +3089,41 @@ actor InsightsEngine {
         acceptT: Float,
         limit: Int = 96
     ) -> [FaceRecord] {
+        let effectiveLimit = max(limit, 160)
+        let reservedForClean = min(56, max(32, effectiveLimit / 3))
+        let confirmedCap = max(24, effectiveLimit - reservedForClean)
+
         var anchors: [FaceRecord] = []
-        anchors.reserveCapacity(min(limit, confirmedAnchors.count + cleanMembers.count))
+        anchors.reserveCapacity(min(effectiveLimit, confirmedAnchors.count + cleanMembers.count))
         var seenIDs = Set<String>()
+
         for f in confirmedAnchors where f.featureVec != nil {
+            guard anchors.count < confirmedCap else { break }
+            if anchors.count >= 20, let fv = f.featureVec {
+                var tooClose = false
+                for a in anchors {
+                    guard let av = a.featureVec else { continue }
+                    if cosineDistance(fv, av) < 0.060 {
+                        tooClose = true
+                        break
+                    }
+                }
+                if tooClose { continue }
+            }
             if seenIDs.insert(f.id).inserted {
                 anchors.append(f)
-                if anchors.count >= limit { return anchors }
             }
         }
+
         let sortedClean = cleanMembers
-            .filter { $0.dist <= acceptT - 0.020 && !seenIDs.contains($0.face.id) && $0.face.featureVec != nil }
+            .filter { $0.dist <= acceptT - 0.015 && !seenIDs.contains($0.face.id) && $0.face.featureVec != nil }
             .sorted { $0.dist < $1.dist }
         for entry in sortedClean {
             guard let fv = entry.face.featureVec else { continue }
             var tooClose = false
             for a in anchors {
                 guard let av = a.featureVec else { continue }
-                if cosineDistance(fv, av) < 0.065 {
+                if cosineDistance(fv, av) < 0.060 {
                     tooClose = true
                     break
                 }
@@ -3041,7 +3131,7 @@ actor InsightsEngine {
             if !tooClose {
                 anchors.append(entry.face)
                 seenIDs.insert(entry.face.id)
-                if anchors.count >= limit { break }
+                if anchors.count >= effectiveLimit { break }
             }
         }
         return anchors
@@ -3055,14 +3145,16 @@ actor InsightsEngine {
         hasCompetitor: Bool,
         poseBlocked: Bool,
         rejectedFaces: [FaceRecord],
-        bridgeAnchors: [FaceRecord]
+        frontierAnchors: [FaceRecord],
+        allAnchors: [FaceRecord]? = nil,
+        corroboratedOnly: Bool = false
     ) -> Float? {
-        guard !poseBlocked, !hasCompetitor, candidateDist <= doubtUpper, !bridgeAnchors.isEmpty,
+        guard !poseBlocked, !hasCompetitor, candidateDist <= doubtUpper, !frontierAnchors.isEmpty,
               let fv = face.featureVec else { return nil }
 
         var bestMemD = Float.greatestFiniteMagnitude
         var secondMemD = Float.greatestFiniteMagnitude
-        for anchor in bridgeAnchors {
+        for anchor in frontierAnchors {
             guard let av = anchor.featureVec else { continue }
             let d = cosineDistance(fv, av)
             if d < bestMemD {
@@ -3073,18 +3165,57 @@ actor InsightsEngine {
             }
         }
 
-        let isLocalBridge = candidateDist <= min(doubtUpper, acceptT + 0.065)
-            && (bestMemD <= 0.285 || (bestMemD <= 0.335 && secondMemD <= 0.365))
-        let isNearCloneBridge = bestMemD <= 0.23
-        guard isLocalBridge || isNearCloneBridge else { return nil }
+        if corroboratedOnly, let allAnchors, allAnchors.count > frontierAnchors.count {
+            var poolBest = Float.greatestFiniteMagnitude
+            var poolSecond = Float.greatestFiniteMagnitude
+            for anchor in allAnchors {
+                guard let av = anchor.featureVec else { continue }
+                let d = cosineDistance(fv, av)
+                if d < poolBest {
+                    poolSecond = poolBest
+                    poolBest = d
+                } else if d < poolSecond {
+                    poolSecond = d
+                }
+            }
+            secondMemD = min(secondMemD, poolSecond)
+        }
+
+        let inWindow = candidateDist <= min(doubtUpper, acceptT + 0.068)
+        let passes: Bool
+        if corroboratedOnly {
+            passes = (inWindow && bestMemD <= 0.335 && secondMemD <= 0.380) || bestMemD <= 0.250
+        } else {
+            let isLocalBridge = inWindow && (bestMemD <= 0.305 || (bestMemD <= 0.355 && secondMemD <= 0.390))
+            let isNearCloneBridge = bestMemD <= 0.240
+            passes = isLocalBridge || isNearCloneBridge
+        }
+        guard passes else { return nil }
 
         if !rejectedFaces.isEmpty {
             let minRej = minRejectedDistance(to: face, rejectedFaces: rejectedFaces)
-            if minRej < min(bestMemD + 0.11, acceptT + 0.045) {
+            let reqMargin = min(bestMemD + 0.105, acceptT + 0.045)
+            if minRej < reqMargin {
                 return nil
             }
         }
-        return min(candidateDist, max(bestMemD, acceptT - 0.015))
+        return min(candidateDist, max(bestMemD, acceptT - 0.020))
+    }
+
+    private static func isReliableBridgeExpansionFace(
+        _ face: FaceRecord,
+        acceptT: Float,
+        rejectedFaces: [FaceRecord]
+    ) -> Bool {
+        guard (face.quality ?? 0.4) >= 0.16,
+              abs(face.yaw ?? 0) < 0.80,
+              (face.minFacePixels ?? 40) >= 28,
+              face.featureVec != nil else { return false }
+        if !rejectedFaces.isEmpty {
+            let minRej = minRejectedDistance(to: face, rejectedFaces: rejectedFaces)
+            if minRej < acceptT + 0.055 { return false }
+        }
+        return true
     }
 
     private static func deduplicateDoubts(
@@ -3106,12 +3237,12 @@ actor InsightsEngine {
                         duplicate = true
                         break
                     }
-                    if let fv, let ev = keptVecs[idx], cosineDistance(fv, ev) <= 0.25 {
+                    if let fv, let ev = keptVecs[idx], cosineDistance(fv, ev) <= 0.28 {
                         duplicate = true
                         break
                     }
                 }
-                if let fv, let ev = keptVecs[idx], cosineDistance(fv, ev) <= 0.10 {
+                if let fv, let ev = keptVecs[idx], cosineDistance(fv, ev) <= 0.14 {
                     duplicate = true
                     break
                 }
@@ -3259,6 +3390,7 @@ actor InsightsEngine {
             let betterCount: Int
             let competingID: String?
             let competingMargin: Float
+            let competingDist: Float
             let bestOtherAccepted: Bool
             let bestOtherID: String?
         }
@@ -3336,6 +3468,7 @@ actor InsightsEngine {
             let minPx = face.minFacePixels ?? 40
             let second = closestAtOrAboveTarget
             let marginToSecond = (second?.dist ?? 2.0) - d
+            let competingDist = second?.dist ?? Float.greatestFiniteMagnitude
             let competingID: String? = (second != nil && marginToSecond < 0.045) ? knownModels[second!.idx].id : nil
 
             var bestOtherAccepted = false
@@ -3351,6 +3484,7 @@ actor InsightsEngine {
                 face: face, dist: d, yaw: yaw, quality: quality, minPx: minPx,
                 betterCount: betterCount, competingID: competingID,
                 competingMargin: marginToSecond,
+                competingDist: competingDist,
                 bestOtherAccepted: bestOtherAccepted, bestOtherID: bestOtherID
             ))
         }
@@ -3380,6 +3514,7 @@ actor InsightsEngine {
                     nearestProtoDist: nearestProto,
                     competingID: cand.competingID,
                     competingMargin: cand.competingMargin,
+                    competingDist: cand.competingDist,
                     minRejDist: minRej,
                     quality: cand.quality,
                     minPx: cand.minPx
@@ -3404,33 +3539,65 @@ actor InsightsEngine {
             }
         }
 
-        // 1-hop local bridge promotion from cleanly accepted members.
-        let bridgeAnchors = Self.buildBridgeAnchors(
+        // Iterative multi-hop corroborated bridge promotion from cleanly accepted members.
+        let initialBridgeAnchors = Self.buildBridgeAnchors(
             confirmedAnchors: targetModel.confirmedAnchors,
             cleanMembers: targetMembers,
             acceptT: acceptT,
             limit: targetModel.dataLimits.maxConfirmedAnchors
         )
-        for cand in deferredCandidates {
+        var allBridgeAnchors = initialBridgeAnchors
+        var frontierAnchors = initialBridgeAnchors
+        var remainingDeferred = deferredCandidates
+
+        for hop in 0..<3 {
+            guard !frontierAnchors.isEmpty, !remainingDeferred.isEmpty else { break }
+            var nextFrontier: [FaceRecord] = []
+            var nextDeferred: [TargetCandidate] = []
+            let corroboratedOnly = hop > 0
+
+            for cand in remainingDeferred {
+                let fkey = Self.frameKey(for: cand.face)
+                if targetClaimedFrames.contains(fkey) { continue }
+
+                if cand.betterCount == 0 {
+                    let poseBlocked = !targetModel.cal.includeSideProfiles && (cand.yaw > 0.65 || cand.quality < 0.16)
+                    let closeCompetitor = cand.competingID != nil
+                        && (cand.competingMargin < 0.032 || cand.competingDist <= acceptT + 0.025)
+                    if let promotedDist = Self.canBridgePromote(
+                        face: cand.face,
+                        candidateDist: cand.dist,
+                        acceptT: acceptT,
+                        doubtUpper: targetModel.effectiveDoubtUpper,
+                        hasCompetitor: closeCompetitor,
+                        poseBlocked: poseBlocked,
+                        rejectedFaces: targetModel.rejectedFaces,
+                        frontierAnchors: frontierAnchors,
+                        allAnchors: allBridgeAnchors,
+                        corroboratedOnly: corroboratedOnly
+                    ) {
+                        targetClaimedFrames.insert(fkey)
+                        targetMembers.append((cand.face, promotedDist))
+                        if Self.isReliableBridgeExpansionFace(cand.face, acceptT: acceptT, rejectedFaces: targetModel.rejectedFaces) {
+                            nextFrontier.append(cand.face)
+                        }
+                        continue
+                    }
+                }
+                nextDeferred.append(cand)
+            }
+
+            remainingDeferred = nextDeferred
+            if nextFrontier.isEmpty { break }
+            allBridgeAnchors.append(contentsOf: nextFrontier)
+            frontierAnchors = nextFrontier
+        }
+
+        for cand in remainingDeferred {
             let fkey = Self.frameKey(for: cand.face)
             if targetClaimedFrames.contains(fkey) { continue }
 
             if cand.betterCount == 0 {
-                let poseBlocked = !targetModel.cal.includeSideProfiles && (cand.yaw > 0.65 || cand.quality < 0.16)
-                if let promotedDist = Self.canBridgePromote(
-                    face: cand.face,
-                    candidateDist: cand.dist,
-                    acceptT: acceptT,
-                    doubtUpper: targetModel.effectiveDoubtUpper,
-                    hasCompetitor: cand.competingID != nil,
-                    poseBlocked: poseBlocked,
-                    rejectedFaces: targetModel.rejectedFaces,
-                    bridgeAnchors: bridgeAnchors
-                ) {
-                    targetClaimedFrames.insert(fkey)
-                    targetMembers.append((cand.face, promotedDist))
-                    continue
-                }
                 if !targetModel.skippedSet.contains(cand.face.id) {
                     targetDoubts.append(DoubtMatch(
                         faceID: cand.face.id, itemID: cand.face.itemID, faceRect: cand.face.paddedRect,
@@ -3579,6 +3746,7 @@ actor InsightsEngine {
             let acceptT = model.effectiveAccept
 
             let poseBlocked = !model.cal.includeSideProfiles && (yaw > 0.65 || quality < 0.16)
+            let competingDist = second?.dist ?? Float.greatestFiniteMagnitude
             let competingID: String? = (second != nil && marginToSecond < 0.045) ? knownModels[second!.idx].id : nil
 
             if !poseBlocked && best.dist <= acceptT {
@@ -3596,6 +3764,7 @@ actor InsightsEngine {
                     nearestProtoDist: nearestProto,
                     competingID: competingID,
                     competingMargin: marginToSecond,
+                    competingDist: competingDist,
                     minRejDist: minRej,
                     quality: quality,
                     minPx: minPx
@@ -3618,19 +3787,93 @@ actor InsightsEngine {
             }
         }
 
-        // 1-hop local bridge promotion from cleanly accepted members across all known people.
-        var bridgeAnchorsByPerson: [String: [FaceRecord]] = [:]
-        bridgeAnchorsByPerson.reserveCapacity(knownModels.count)
+        // Iterative multi-hop corroborated bridge promotion from cleanly accepted members across all known people.
+        var allBridgeAnchorsByPerson: [String: [FaceRecord]] = [:]
+        allBridgeAnchorsByPerson.reserveCapacity(knownModels.count)
+        var frontierAnchorsByPerson: [String: [FaceRecord]] = [:]
+        frontierAnchorsByPerson.reserveCapacity(knownModels.count)
         for model in knownModels {
-            bridgeAnchorsByPerson[model.id] = Self.buildBridgeAnchors(
+            let initial = Self.buildBridgeAnchors(
                 confirmedAnchors: model.confirmedAnchors,
                 cleanMembers: knownMembers[model.id] ?? [],
                 acceptT: model.effectiveAccept,
                 limit: model.dataLimits.maxConfirmedAnchors
             )
+            allBridgeAnchorsByPerson[model.id] = initial
+            frontierAnchorsByPerson[model.id] = initial
         }
 
-        for entry in deferredEntries {
+        var remainingDeferred = deferredEntries
+        for hop in 0..<3 {
+            guard !remainingDeferred.isEmpty else { break }
+            var nextFrontierByPerson: [String: [FaceRecord]] = [:]
+            var nextDeferred: [(face: FaceRecord, scores: [(idx: Int, dist: Float)], bestDist: Float)] = []
+            nextDeferred.reserveCapacity(remainingDeferred.count)
+            let corroboratedOnly = hop > 0
+
+            for entry in remainingDeferred {
+                let face = entry.face
+                let fkey = Self.frameKey(for: face)
+                let eligibleScores = entry.scores.filter { !(claimedFramesByPerson[knownModels[$0.idx].id]?.contains(fkey) ?? false) }
+                guard let best = eligibleScores.first else {
+                    remainingFaces.append(face)
+                    continue
+                }
+
+                let model = knownModels[best.idx]
+                let second = eligibleScores.dropFirst().first
+                let marginToSecond = (second?.dist ?? 2.0) - best.dist
+                let competingDist = second?.dist ?? Float.greatestFiniteMagnitude
+                let yaw = abs(face.yaw ?? 0)
+                let quality = face.quality ?? 0.5
+                let acceptT = model.effectiveAccept
+                let doubtT = model.effectiveDoubtUpper
+
+                let poseBlocked = !model.cal.includeSideProfiles && (yaw > 0.65 || quality < 0.16)
+                let competingID: String? = (second != nil && marginToSecond < 0.045) ? knownModels[second!.idx].id : nil
+                let closeCompetitor = competingID != nil && (marginToSecond < 0.032 || competingDist <= acceptT + 0.025)
+
+                if !poseBlocked && best.dist <= acceptT {
+                    claimedFramesByPerson[model.id, default: []].insert(fkey)
+                    knownMembers[model.id, default: []].append((face, best.dist))
+                    if Self.isReliableBridgeExpansionFace(face, acceptT: acceptT, rejectedFaces: model.rejectedFaces) {
+                        nextFrontierByPerson[model.id, default: []].append(face)
+                    }
+                    continue
+                }
+
+                if let promotedDist = Self.canBridgePromote(
+                    face: face,
+                    candidateDist: best.dist,
+                    acceptT: acceptT,
+                    doubtUpper: doubtT,
+                    hasCompetitor: closeCompetitor,
+                    poseBlocked: poseBlocked,
+                    rejectedFaces: model.rejectedFaces,
+                    frontierAnchors: frontierAnchorsByPerson[model.id] ?? [],
+                    allAnchors: allBridgeAnchorsByPerson[model.id] ?? [],
+                    corroboratedOnly: corroboratedOnly
+                ) {
+                    claimedFramesByPerson[model.id, default: []].insert(fkey)
+                    knownMembers[model.id, default: []].append((face, promotedDist))
+                    if Self.isReliableBridgeExpansionFace(face, acceptT: acceptT, rejectedFaces: model.rejectedFaces) {
+                        nextFrontierByPerson[model.id, default: []].append(face)
+                    }
+                    continue
+                }
+
+                nextDeferred.append(entry)
+            }
+
+            remainingDeferred = nextDeferred
+            if nextFrontierByPerson.isEmpty { break }
+            for (pid, added) in nextFrontierByPerson {
+                allBridgeAnchorsByPerson[pid, default: []].append(contentsOf: added)
+            }
+            frontierAnchorsByPerson = nextFrontierByPerson
+        }
+
+        for entry in remainingDeferred {
             let face = entry.face
             let fkey = Self.frameKey(for: face)
             let eligibleScores = entry.scores.filter { !(claimedFramesByPerson[knownModels[$0.idx].id]?.contains(fkey) ?? false) }
@@ -3654,21 +3897,6 @@ actor InsightsEngine {
             if !poseBlocked && best.dist <= acceptT {
                 claimedFramesByPerson[model.id, default: []].insert(fkey)
                 knownMembers[model.id, default: []].append((face, best.dist))
-                continue
-            }
-
-            if let promotedDist = Self.canBridgePromote(
-                face: face,
-                candidateDist: best.dist,
-                acceptT: acceptT,
-                doubtUpper: doubtT,
-                hasCompetitor: competingID != nil,
-                poseBlocked: poseBlocked,
-                rejectedFaces: model.rejectedFaces,
-                bridgeAnchors: bridgeAnchorsByPerson[model.id] ?? []
-            ) {
-                claimedFramesByPerson[model.id, default: []].insert(fkey)
-                knownMembers[model.id, default: []].append((face, promotedDist))
                 continue
             }
 
@@ -3787,7 +4015,7 @@ actor InsightsEngine {
             for i in 0..<(clusters.count - 1) {
                 for j in (i + 1)..<clusters.count {
                     let cd = Self.cosineDistance(clusters[i].centroidF, clusters[j].centroidF)
-                    guard cd <= 0.535 else { continue }
+                    guard cd <= 0.545 else { continue }
 
                     var pairDists: [Float] = []
                     pairDists.reserveCapacity(clusters[i].prototypes.count * clusters[j].prototypes.count)
@@ -3806,13 +4034,13 @@ actor InsightsEngine {
                     guard !pairDists.isEmpty else { continue }
                     let meanProto = sumProto / Float(pairDists.count)
 
-                    let standardMerge = cd <= 0.500 && minProto <= 0.465 && meanProto <= 0.545
+                    let standardMerge = cd <= 0.510 && minProto <= 0.475 && meanProto <= 0.555
                     var bridgeMerge = false
-                    if !standardMerge && clusters[i].prototypes.count >= 2 && clusters[j].prototypes.count >= 2 && meanProto <= 0.565 {
+                    if !standardMerge && clusters[i].prototypes.count >= 2 && clusters[j].prototypes.count >= 2 && meanProto <= 0.570 {
                         pairDists.sort()
                         let k = min(3, pairDists.count)
                         let topKMean = pairDists.prefix(k).reduce(0, +) / Float(k)
-                        bridgeMerge = topKMean <= 0.460
+                        bridgeMerge = topKMean <= 0.470
                     }
                     guard standardMerge || bridgeMerge else { continue }
 
@@ -3942,6 +4170,94 @@ actor InsightsEngine {
                                              competingName: nil, inGroup: false),
                     isCurrentlyInGroup: false, competingPersonID: nil
                 ))
+            }
+        }
+
+        // Safely absorb cohesive unnamed sub-clusters whose prototypes clearly belong to a single known person
+        // with no close competing person or rejected lookalike conflict.
+        if !knownModels.isEmpty && !clusters.isEmpty {
+            for ci in clusters.indices {
+                let cluster = clusters[ci]
+                guard cluster.members.count >= 2,
+                      !cluster.prototypes.isEmpty,
+                      !cluster.members.contains(where: { data.names[resolveMerge($0.face.id)] != nil }) else {
+                    continue
+                }
+                let hiddenMatched = cluster.members.contains { hiddenSet.contains(resolveMerge($0.face.id)) }
+                if hiddenMatched { continue }
+
+                var modelScores: [(idx: Int, top2Mean: Float, bestProto: Float, closeCount: Int)] = []
+                for (mi, model) in knownModels.enumerated() {
+                    if cluster.members.contains(where: { model.rejectedSet.contains($0.face.id) }) { continue }
+                    let centD = Self.cosineDistance(cluster.centroidF, model.centroidF)
+                    guard centD <= 0.62 else { continue }
+
+                    var pDists: [Float] = []
+                    pDists.reserveCapacity(cluster.prototypes.count)
+                    for p in cluster.prototypes {
+                        let rawD = Self.prototypeDistance(
+                            face: p,
+                            centroidFeature: model.centroidF,
+                            subCentroids: model.subCentroids,
+                            prototypes: model.anchors,
+                            confirmedAnchors: model.confirmedAnchors,
+                            referenceIDs: model.refSet,
+                            confirmedIDs: model.confirmedSet
+                        )
+                        let d = Self.applyNegativeRepulsion(
+                            baseDistance: rawD,
+                            face: p,
+                            rejectedFaces: model.rejectedFaces,
+                            positiveAnchors: model.positiveAnchors
+                        )
+                        pDists.append(d)
+                    }
+                    pDists.sort()
+                    guard let bestP = pDists.first else { continue }
+                    let k = min(2, pDists.count)
+                    let top2Mean = pDists.prefix(k).reduce(0, +) / Float(k)
+                    let closeCount = pDists.prefix(while: { $0 <= model.effectiveDoubtUpper }).count
+                    modelScores.append((mi, top2Mean, bestP, closeCount))
+                }
+                guard !modelScores.isEmpty else { continue }
+                modelScores.sort { $0.top2Mean < $1.top2Mean }
+
+                let best = modelScores[0]
+                let targetModel = knownModels[best.idx]
+                let secondTop2 = modelScores.dropFirst().first?.top2Mean ?? 2.0
+                let margin = secondTop2 - best.top2Mean
+
+                guard best.top2Mean <= targetModel.effectiveAccept + 0.008,
+                      best.bestProto <= targetModel.effectiveAccept - 0.005,
+                      best.closeCount >= min(2, cluster.prototypes.count),
+                      margin >= 0.065 else {
+                    continue
+                }
+
+                // Verify rejection safety for every cluster member before absorbing.
+                let safeMembers = cluster.members.allSatisfy { entry in
+                    guard !targetModel.rejectedFaces.isEmpty else { return true }
+                    let minRej = Self.minRejectedDistance(to: entry.face, rejectedFaces: targetModel.rejectedFaces)
+                    return minRej >= min(targetModel.effectiveAccept + 0.055, best.top2Mean + 0.085)
+                }
+                guard safeMembers else { continue }
+
+                var absorbedFaceIDs = Set<String>()
+                for entry in cluster.members {
+                    let fkey = Self.frameKey(for: entry.face)
+                    if claimedFramesByPerson[targetModel.id]?.contains(fkey) == true { continue }
+                    if !targetModel.cal.includeSideProfiles && (abs(entry.face.yaw ?? 0) > 0.65 || (entry.face.quality ?? 0.5) < 0.16) {
+                        continue
+                    }
+                    claimedFramesByPerson[targetModel.id, default: []].insert(fkey)
+                    knownMembers[targetModel.id, default: []].append((entry.face, min(best.top2Mean, max(entry.dist, targetModel.effectiveAccept - 0.015))))
+                    absorbedFaceIDs.insert(entry.face.id)
+                }
+                if !absorbedFaceIDs.isEmpty {
+                    knownDoubts[targetModel.id]?.removeAll { absorbedFaceIDs.contains($0.faceID) }
+                    clusters[ci].members.removeAll()
+                    unknownDoubtsByCluster[ci] = nil
+                }
             }
         }
 
@@ -4380,32 +4696,53 @@ actor InsightsEngine {
     }
 
     func confirmFace(_ faceID: String, for personID: String) {
+        confirmFaces([faceID], for: personID)
+    }
+
+    func confirmFaces(_ faceIDs: [String], for personID: String) {
+        guard !faceIDs.isEmpty else { return }
         ensureLoaded()
         let pid = resolveMerge(personID)
         var cal = data.calibrations[pid] ?? PersonCalibration()
-        cal.rejectedFaceIDs.removeAll { $0 == faceID }
-        cal.skippedFaceIDs.removeAll { $0 == faceID }
-        if !cal.confirmedFaceIDs.contains(faceID) {
+        let addSet = Set(faceIDs)
+        cal.rejectedFaceIDs.removeAll { addSet.contains($0) }
+        cal.skippedFaceIDs.removeAll { addSet.contains($0) }
+
+        var existingConfirmed = Set(cal.confirmedFaceIDs)
+        for faceID in faceIDs where existingConfirmed.insert(faceID).inserted {
             cal.confirmedFaceIDs.append(faceID)
         }
-        if !cal.referenceFaceIDs.contains(faceID),
-           let face = data.faces.first(where: { $0.id == faceID }) {
-            let refIDSet = Set(cal.referenceFaceIDs)
-            var refFacesByID: [String: FaceRecord] = [:]
-            for f in data.faces where refIDSet.contains(f.id) {
-                refFacesByID[f.id] = f
+
+        let maxRefCap = dynamicReferenceAnchorLimit(for: pid)
+        let allowUpgrade = Self.isGlobalAutoRefreshAnchorsEnabled
+        var facesByID: [String: FaceRecord]? = nil
+        func ensureFaceLookup() -> [String: FaceRecord] {
+            if let cached = facesByID { return cached }
+            var map: [String: FaceRecord] = [:]
+            let wanted = Set(cal.referenceFaceIDs).union(addSet)
+            for f in data.faces where wanted.contains(f.id) {
+                map[f.id] = f
             }
-            _ = Self.tryPromoteDiverseReferenceAnchor(
-                face: face,
-                into: &cal,
-                facesByID: refFacesByID,
-                maxReferenceAnchors: dynamicReferenceAnchorLimit(for: pid),
-                allowSmartUpgradeAtCapacity: Self.isGlobalAutoRefreshAnchorsEnabled
-            )
+            facesByID = map
+            return map
         }
+
+        for faceID in faceIDs where !cal.referenceFaceIDs.contains(faceID) {
+            let map = ensureFaceLookup()
+            if let face = map[faceID] {
+                _ = Self.tryPromoteDiverseReferenceAnchor(
+                    face: face,
+                    into: &cal,
+                    facesByID: map,
+                    maxReferenceAnchors: maxRefCap,
+                    allowSmartUpgradeAtCapacity: allowUpgrade
+                )
+            }
+        }
+
         for otherID in data.calibrations.keys where otherID != pid {
-            data.calibrations[otherID]?.confirmedFaceIDs.removeAll { $0 == faceID }
-            data.calibrations[otherID]?.referenceFaceIDs.removeAll { $0 == faceID }
+            data.calibrations[otherID]?.confirmedFaceIDs.removeAll { addSet.contains($0) }
+            data.calibrations[otherID]?.referenceFaceIDs.removeAll { addSet.contains($0) }
         }
         cal.isCalibrated = true
         data.calibrations[pid] = cal
@@ -4436,10 +4773,16 @@ actor InsightsEngine {
     }
 
     func skipDoubt(_ faceID: String, for personID: String) {
+        skipDoubts([faceID], for: personID)
+    }
+
+    func skipDoubts(_ faceIDs: [String], for personID: String) {
+        guard !faceIDs.isEmpty else { return }
         ensureLoaded()
         let pid = resolveMerge(personID)
         var cal = data.calibrations[pid] ?? PersonCalibration()
-        if !cal.skippedFaceIDs.contains(faceID) {
+        var existingSkipped = Set(cal.skippedFaceIDs)
+        for faceID in faceIDs where existingSkipped.insert(faceID).inserted {
             cal.skippedFaceIDs.append(faceID)
         }
         data.calibrations[pid] = cal
@@ -4740,6 +5083,7 @@ actor InsightsEngine {
             }
 
             let marginToSecond = (closestAtOrAboveTarget?.dist ?? 2.0) - d
+            let competingDist = closestAtOrAboveTarget?.dist ?? Float.greatestFiniteMagnitude
             let hasCloseCompetitor = (closestAtOrAboveTarget != nil && marginToSecond < 0.045)
             let nearestProtoDist = Self.nearestPrototypeDistance(
                 to: face,
@@ -4762,7 +5106,8 @@ actor InsightsEngine {
                 skipped: targetModel.skippedSet.contains(face.id),
                 betterCount: betterCount,
                 hasCloseCompetitor: hasCloseCompetitor,
-                competingMargin: marginToSecond
+                competingMargin: marginToSecond,
+                competingDist: competingDist
             ))
         }
 
@@ -4839,6 +5184,7 @@ actor InsightsEngine {
                     nearestProtoDist: cand.nearestProtoDist,
                     competingID: cand.hasCloseCompetitor ? "comp" : nil,
                     competingMargin: cand.competingMargin,
+                    competingDist: cand.competingDist,
                     minRejDist: cand.minRejDist,
                     quality: cand.quality,
                     minPx: cand.minPx
@@ -4864,31 +5210,60 @@ actor InsightsEngine {
             }
         }
 
-        let bridgeAnchors = Self.buildBridgeAnchors(
+        let initialBridgeAnchors = Self.buildBridgeAnchors(
             confirmedAnchors: finalized.confirmedAnchors,
             cleanMembers: cleanMembers,
-            acceptT: finalized.effectiveAccept
+            acceptT: finalized.effectiveAccept,
+            limit: finalized.dataLimits.maxConfirmedAnchors
         )
-        for cand in deferred {
-            if claimedFrames.contains(cand.frameKey) { continue }
-            if cand.betterCount == 0 {
-                let poseBlocked = !includeSideProfiles && (cand.yaw > 0.65 || cand.quality < 0.16)
-                if let _ = Self.canBridgePromote(
-                    face: cand.face,
-                    candidateDist: cand.distance,
-                    acceptT: finalized.effectiveAccept,
-                    doubtUpper: finalized.effectiveDoubtUpper,
-                    hasCompetitor: cand.hasCloseCompetitor,
-                    poseBlocked: poseBlocked,
-                    rejectedFaces: finalized.rejectedFaces,
-                    bridgeAnchors: bridgeAnchors
-                ) {
-                    claimedFrames.insert(cand.frameKey)
-                    matchedItems.insert(cand.itemID)
-                    cleanMemberItems.insert(cand.itemID)
-                    continue
+        var allBridgeAnchors = initialBridgeAnchors
+        var frontierAnchors = initialBridgeAnchors
+        var remainingDeferred = deferred
+
+        for hop in 0..<3 {
+            guard !frontierAnchors.isEmpty, !remainingDeferred.isEmpty else { break }
+            var nextFrontier: [FaceRecord] = []
+            var nextDeferred: [PreviewCandidate] = []
+            let corroboratedOnly = hop > 0
+
+            for cand in remainingDeferred {
+                if claimedFrames.contains(cand.frameKey) { continue }
+                if cand.betterCount == 0 {
+                    let poseBlocked = !includeSideProfiles && (cand.yaw > 0.65 || cand.quality < 0.16)
+                    let closeCompetitor = cand.hasCloseCompetitor
+                        && (cand.competingMargin < 0.032 || cand.competingDist <= finalized.effectiveAccept + 0.025)
+                    if let _ = Self.canBridgePromote(
+                        face: cand.face,
+                        candidateDist: cand.distance,
+                        acceptT: finalized.effectiveAccept,
+                        doubtUpper: finalized.effectiveDoubtUpper,
+                        hasCompetitor: closeCompetitor,
+                        poseBlocked: poseBlocked,
+                        rejectedFaces: finalized.rejectedFaces,
+                        frontierAnchors: frontierAnchors,
+                        allAnchors: allBridgeAnchors,
+                        corroboratedOnly: corroboratedOnly
+                    ) {
+                        claimedFrames.insert(cand.frameKey)
+                        matchedItems.insert(cand.itemID)
+                        cleanMemberItems.insert(cand.itemID)
+                        if Self.isReliableBridgeExpansionFace(cand.face, acceptT: finalized.effectiveAccept, rejectedFaces: finalized.rejectedFaces) {
+                            nextFrontier.append(cand.face)
+                        }
+                        continue
+                    }
                 }
+                nextDeferred.append(cand)
             }
+
+            remainingDeferred = nextDeferred
+            if nextFrontier.isEmpty { break }
+            allBridgeAnchors.append(contentsOf: nextFrontier)
+            frontierAnchors = nextFrontier
+        }
+
+        for cand in remainingDeferred {
+            if claimedFrames.contains(cand.frameKey) { continue }
             if !cand.skipped {
                 doubtFacesByID[cand.faceID] = cand.face
                 previewDoubts.append(DoubtMatch(
@@ -4925,7 +5300,15 @@ actor InsightsEngine {
         for personID: String,
         existingItemIDs: Set<String>
     ) -> Person? {
-        confirmFace(faceID, for: personID)
+        confirmFacesAndRecalibrate([faceID], for: personID, existingItemIDs: existingItemIDs)
+    }
+
+    func confirmFacesAndRecalibrate(
+        _ faceIDs: [String],
+        for personID: String,
+        existingItemIDs: Set<String>
+    ) -> Person? {
+        confirmFaces(faceIDs, for: personID)
         return recalibratePerson(personID, existingItemIDs: existingItemIDs)
     }
 
@@ -4935,10 +5318,19 @@ actor InsightsEngine {
         confirmingSurvivor survivorID: String? = nil,
         existingItemIDs: Set<String>
     ) -> Person? {
+        rejectFacesAndRecalibrate([faceID], from: personID, confirmingSurvivor: survivorID, existingItemIDs: existingItemIDs)
+    }
+
+    func rejectFacesAndRecalibrate(
+        _ faceIDs: [String],
+        from personID: String,
+        confirmingSurvivor survivorID: String? = nil,
+        existingItemIDs: Set<String>
+    ) -> Person? {
         if let survivorID {
             confirmFace(survivorID, for: personID)
         }
-        rejectFace(faceID, from: personID)
+        rejectFaces(faceIDs, from: personID)
         return recalibratePerson(personID, existingItemIDs: existingItemIDs)
     }
 

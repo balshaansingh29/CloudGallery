@@ -1,28 +1,39 @@
 import AppKit
 import SwiftUI
 
-/// The Settings window (⌘,): General, Appearance, Sources, Faces, Hidden and About.
+/// The Settings window (⌘,): General, Appearance, Sources, Backup, Faces, Hidden and About.
 struct SettingsView: View {
+    @Environment(LibraryStore.self) private var store
     @State private var accent = SystemAccent.shared
     @State private var updater = AppUpdater.shared
 
     var body: some View {
-        TabView {
+        @Bindable var store = store
+        TabView(selection: $store.selectedSettingsTab) {
             GeneralSettings()
                 .tabItem { Label("General", systemImage: "gearshape") }
+                .tag(SettingsTab.general)
             AppearanceSettings()
                 .tabItem { Label("Appearance", systemImage: "paintbrush") }
+                .tag(SettingsTab.appearance)
             SourcesView(showsDone: false)
                 .tabItem { Label("Sources", systemImage: "externaldrive.connected.to.line.below") }
+                .tag(SettingsTab.sources)
+            BackupSettingsForm()
+                .tabItem { Label("Backup", systemImage: "externaldrive.badge.timemachine") }
+                .tag(SettingsTab.backup)
             FacesSettings()
                 .tabItem { Label("Faces", systemImage: "face.smiling") }
+                .tag(SettingsTab.faces)
             HiddenSettings()
                 .tabItem { Label("Hidden", systemImage: "eye.slash") }
+                .tag(SettingsTab.hidden)
             AboutSettings()
                 .tabItem { Label("About", systemImage: "info.circle") }
+                .tag(SettingsTab.about)
         }
         .tint(accent.color)
-        .frame(width: 600, height: 580)
+        .frame(width: 640, height: 600)
         .onAppear { accent.refresh() }
         .trackWindow { updater.settingsWindow = $0 }
         .sheet(isPresented: updater.modalBinding(for: .settings)) {
@@ -613,3 +624,4 @@ private struct FacesSettings: View {
         return "Optimised: " + parts.joined(separator: ", ") + "."
     }
 }
+

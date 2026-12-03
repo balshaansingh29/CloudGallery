@@ -161,12 +161,26 @@ enum MediaTypes {
     ]
     static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
 
+    /// Zero-bridging extension slice (returns `""` for dotfiles or names without an extension).
+    static func extensionSlice(_ name: String) -> Substring {
+        guard let dot = name.lastIndex(of: "."), dot > name.startIndex else { return "" }
+        let after = name.index(after: dot)
+        return after < name.endIndex ? name[after...] : ""
+    }
+
+    static func stemSlice(_ name: String) -> Substring {
+        guard let dot = name.lastIndex(of: "."), dot > name.startIndex else { return name[...] }
+        return name[..<dot]
+    }
+
     static func kind(name: String, mime: String?) -> MediaKind? {
         if let mime {
             if mime.hasPrefix("image/") { return .photo }
             if mime.hasPrefix("video/") { return .video }
         }
-        let ext = (name as NSString).pathExtension.lowercased()
+        let rawExt = extensionSlice(name)
+        guard !rawExt.isEmpty else { return nil }
+        let ext = rawExt.lowercased()
         if photoExtensions.contains(ext) { return .photo }
         if videoExtensions.contains(ext) { return .video }
         return nil
@@ -183,7 +197,7 @@ enum LivePhotoPairing {
     private static let stillExtensions: Set<String> = ["heic", "heif", "jpg", "jpeg"]
 
     private static func key(_ item: MediaItem) -> String {
-        let base = (item.name as NSString).deletingPathExtension.lowercased()
+        let base = MediaTypes.stemSlice(item.name).lowercased()
         return item.accountID + "|" + item.folder.lowercased() + "|" + base
     }
 
@@ -193,15 +207,16 @@ enum LivePhotoPairing {
         var clips: [String: MediaItem] = [:]
         for v in items where v.kind == .video
             && v.size <= maxClipBytes
-            && (v.name as NSString).pathExtension.lowercased() == "mov" {
+            && MediaTypes.extensionSlice(v.name).caseInsensitiveCompare("mov") == .orderedSame {
             clips[key(v)] = v
         }
         if clips.isEmpty { return ([:], []) }
 
         var map: [String: MediaItem] = [:]
         var hidden = Set<String>()
-        for p in items where p.kind == .photo
-            && stillExtensions.contains((p.name as NSString).pathExtension.lowercased()) {
+        for p in items where p.kind == .photo {
+            let ext = MediaTypes.extensionSlice(p.name)
+            guard !ext.isEmpty, stillExtensions.contains(ext.lowercased()) else { continue }
             if let clip = clips[key(p)] {
                 map[p.id] = clip
                 hidden.insert(clip.id)

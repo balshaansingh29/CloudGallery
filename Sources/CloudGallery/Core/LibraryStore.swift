@@ -26,7 +26,7 @@ enum SmartAlbum: String, CaseIterable, Hashable, Identifiable, Sendable {
 }
 
 enum SidebarSelection: Hashable {
-    case all, favorites, photos, videos, places
+    case all, favorites, photos, videos, places, backup
     case userAlbum(String)
     case person(String)
     case place(String)
@@ -38,6 +38,10 @@ enum SidebarSelection: Hashable {
 enum Grouping: String, CaseIterable, Identifiable {
     case month, day
     var id: String { rawValue }
+}
+
+enum SettingsTab: String, CaseIterable, Hashable {
+    case general, appearance, sources, backup, faces, hidden, about
 }
 
 enum SyncState: Equatable {
@@ -66,7 +70,7 @@ struct OnlineVideoScanProgress: Equatable, Sendable {
 }
 
 @MainActor
-private final class PowerSourceMonitor {
+final class PowerSourceMonitor {
     nonisolated(unsafe) private var runLoopSource: CFRunLoopSource?
     private let onChange: @MainActor () -> Void
 
@@ -223,10 +227,17 @@ enum SnapshotBuilder {
         placeCells: [String: String] = [:]
     ) -> ViewSnapshot {
         var view = ViewSnapshot()
-        let recentCutoff = Date().addingTimeInterval(-30 * 86_400)
+        if case .backup = selection {
+            return view
+        }
+        let recentCutoff: Date? = {
+            if case .smart(.recents) = selection { return Date().addingTimeInterval(-30 * 86_400) }
+            return nil
+        }()
+        let hasQuery = !query.isEmpty
 
         let filtered: [MediaItem]
-        if case .all = selection, query.isEmpty {
+        if case .all = selection, !hasQuery {
             filtered = index.items
         } else {
             filtered = index.items.filter { item in
@@ -237,6 +248,7 @@ enum SnapshotBuilder {
                 case .photos: inSelection = item.kind == .photo
                 case .videos: inSelection = item.kind == .video
                 case .places: inSelection = PlaceKey.isValid(item.latitude, item.longitude)
+                case .backup: inSelection = false
                 case .userAlbum, .person, .place: inSelection = albumMembers.contains(item.id)
                 case .account(let id): inSelection = item.accountID == id
                 case .folder(let id, let path):
@@ -244,13 +256,13 @@ enum SnapshotBuilder {
                         && (item.folder == path || item.folder.hasPrefix(path + "/"))
                 case .smart(let album):
                     switch album {
-                    case .recents: inSelection = item.date >= recentCutoff
+                    case .recents: inSelection = item.date >= (recentCutoff ?? .distantFuture)
                     case .live: inSelection = index.liveMap[item.id] != nil
                     case .screenshots: inSelection = item.kind == .photo && isScreenshot(item.name)
                     }
                 }
                 guard inSelection else { return false }
-                if query.isEmpty { return true }
+                if !hasQuery { return true }
                 let placeName = LibraryStore.resolvedPlaceName(for: item, cells: placeCells)
                 return query.matches(item, isLive: index.liveMap[item.id] != nil,
                                      isFavorite: favorites.contains(item.id),
@@ -258,29 +270,35 @@ enum SnapshotBuilder {
             }
         }
 
-        // Group sequentially (already sorted newest-first).
+        // Group sequentially (already sorted newest-first) using an integer date key
+        // so we only allocate section ID/title strings once per section boundary.
         let cal = Calendar.current
+        let isDay = grouping == .day
+        let components: Set<Calendar.Component> = isDay ? [.year, .month, .day] : [.year, .month]
         var sections: [MediaSection] = []
-        var currentKey = ""
+        var currentKey = Int.min
+        var currentID = ""
         var currentTitle = ""
         var bucket: [MediaItem] = []
 
         func flush() {
             if !bucket.isEmpty {
-                sections.append(MediaSection(id: currentKey, title: currentTitle, items: bucket))
+                sections.append(MediaSection(id: currentID, title: currentTitle, items: bucket))
                 bucket = []
             }
         }
 
         for item in filtered {
-            let c = cal.dateComponents([.year, .month, .day], from: item.date)
-            let key = grouping == .day
-                ? "\(c.year ?? 0)-\(c.month ?? 0)-\(c.day ?? 0)"
-                : "\(c.year ?? 0)-\(c.month ?? 0)"
+            let c = cal.dateComponents(components, from: item.date)
+            let y = c.year ?? 0
+            let m = c.month ?? 0
+            let d = isDay ? (c.day ?? 0) : 0
+            let key = (y &* 512) &+ (m &* 32) &+ d
             if key != currentKey {
                 flush()
                 currentKey = key
-                currentTitle = grouping == .day
+                currentID = isDay ? "\(y)-\(m)-\(d)" : "\(y)-\(m)"
+                currentTitle = isDay
                     ? item.date.formatted(.dateTime.weekday(.wide).day().month(.wide).year())
                     : item.date.formatted(.dateTime.month(.wide).year())
             }
@@ -294,8 +312,9 @@ enum SnapshotBuilder {
     }
 
     private static func isScreenshot(_ name: String) -> Bool {
-        let n = name.lowercased()
-        return n.hasPrefix("screenshot") || n.hasPrefix("screen shot") || n.hasPrefix("simulator screenshot")
+        name.range(of: "screenshot", options: [.anchored, .caseInsensitive]) != nil
+            || name.range(of: "screen shot", options: [.anchored, .caseInsensitive]) != nil
+            || name.range(of: "simulator screenshot", options: [.anchored, .caseInsensitive]) != nil
     }
 
     // MARK: Smart album tree
@@ -393,7 +412,12 @@ enum CatalogFile {
 @Observable
 final class LibraryStore {
     // UI state
-    var accounts: [Account] = []
+    var accounts: [Account] = [] {
+        didSet {
+            accountsByID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        }
+    }
+    @ObservationIgnored private var accountsByID: [String: Account] = [:]
     var selection: SidebarSelection? = .all
     var searchText = ""
     var grouping: Grouping = Grouping(rawValue: UserDefaults.standard.string(forKey: "defaultGrouping") ?? "") ?? .month
@@ -452,6 +476,25 @@ final class LibraryStore {
     var showAllPeople = false
     var showAllPlaces = false
     var calibratingPersonID: String?
+    var selectedSettingsTab: SettingsTab = .general
+    @ObservationIgnored var openSettingsWindow: (@MainActor () -> Void)?
+    var backup: BackupManager { BackupManager.shared }
+
+    func openBackupSettings() {
+        selectedSettingsTab = .backup
+        openSettingsWindow?()
+    }
+
+    func openDriveBackup() {
+        closeViewer()
+        endPeek()
+        editingItemID = nil
+        selection = .backup
+        if let mainWin = AppUpdater.shared.mainWindow {
+            mainWin.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
     @ObservationIgnored var calibrationStartAtDoubts = false
     @ObservationIgnored var openViewerWithInfo = false
     @ObservationIgnored var pendingViewerSeekTime: (itemID: String, seconds: Double)?
@@ -566,6 +609,9 @@ final class LibraryStore {
                 fraction: nil
             ))
         }
+        if let backupProgress = backup.sidebarProgress {
+            list.append(backupProgress)
+        }
         return list
     }
 
@@ -581,7 +627,7 @@ final class LibraryStore {
     func item(withID id: String) -> MediaItem? { itemsByID[id] }
 
     func account(for item: MediaItem) -> Account? {
-        accounts.first { $0.id == item.accountID }
+        accountsByID[item.accountID]
     }
 
     nonisolated static func resolvedPlaceName(for item: MediaItem, cells: [String: String]) -> String? {
@@ -609,11 +655,12 @@ final class LibraryStore {
         case .photos: "Photos"
         case .videos: "Videos"
         case .places: "Places"
+        case .backup: "Drive Backup"
         case .userAlbum(let id): userAlbums.first { $0.id == id }?.name ?? "Album"
         case .person(let id): people.first { $0.id == id }.map(displayName) ?? "Person"
         case .place(let name): name
         case .smart(let album): album.title
-        case .account(let id): accounts.first { $0.id == id }?.displayName ?? "Source"
+        case .account(let id): accountsByID[id]?.displayName ?? "Source"
         case .folder(_, let path): path.isEmpty ? "Top level" : (path as NSString).lastPathComponent
         }
     }
@@ -635,6 +682,7 @@ final class LibraryStore {
         if powerMonitor == nil {
             powerMonitor = PowerSourceMonitor { [weak self] in
                 self?.handleOnlineVideoChargingStateChanged()
+                self?.backup.handlePowerSourceChanged()
             }
         }
         ShareExport.cleanStaging()
@@ -706,26 +754,25 @@ final class LibraryStore {
         let items = ignored.isEmpty
             ? Array(itemsByID.values)
             : itemsByID.values.filter { item in !ignored.contains { $0.matches(item) } }
+        backup.libraryDidUpdate(items: items, accounts: accounts, isSyncing: isSyncing)
         let names = Dictionary(accounts.map { ($0.id, $0.displayName) }, uniquingKeysWith: { a, _ in a })
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let index = SnapshotBuilder.buildIndex(items: items, accountNames: names)
-            await MainActor.run {
-                guard let self, self.indexGeneration == gen else { return }
-                self.index = index
-                self.counts = index.counts
-                self.smartCounts = index.smart
-                self.albums = index.albums
-                self.liveMap = index.liveMap
-                self.refilter()
-                if refreshInsightsNow {
-                    Task {
-                        await self.applyPeople()
-                        await self.applyPlaces()
-                    }
-                } else {
-                    self.scheduleInsights()
-                }
+        Task { @MainActor [weak self] in
+            let index = await Task.detached(priority: .userInitiated) {
+                SnapshotBuilder.buildIndex(items: items, accountNames: names)
+            }.value
+            guard let self, self.indexGeneration == gen else { return }
+            self.index = index
+            self.counts = index.counts
+            self.smartCounts = index.smart
+            self.albums = index.albums
+            self.liveMap = index.liveMap
+            self.refilter()
+            if refreshInsightsNow {
+                await self.applyPeople()
+                await self.applyPlaces()
+            } else {
+                self.scheduleInsights()
             }
         }
     }
@@ -749,25 +796,25 @@ final class LibraryStore {
         let grouping = self.grouping
         let placeCells = self.placeNamesByCell
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let view = SnapshotBuilder.buildView(
-                index: index, selection: selection, query: query,
-                favorites: favorites, albumMembers: members, grouping: grouping,
-                placeCells: placeCells)
-            await MainActor.run {
-                guard let self, self.viewGeneration == gen else { return }
-                // Animate small changes only; re-animating thousands of cells would stutter.
-                let small = !self.flat.isEmpty && abs(view.flat.count - self.flat.count) <= 24
-                    && view.flat.count < 2_000
-                if small {
-                    withAnimation(.fluid) {
-                        self.sections = view.sections
-                        self.flat = view.flat
-                    }
-                } else {
+        Task { @MainActor [weak self] in
+            let view = await Task.detached(priority: .userInitiated) {
+                SnapshotBuilder.buildView(
+                    index: index, selection: selection, query: query,
+                    favorites: favorites, albumMembers: members, grouping: grouping,
+                    placeCells: placeCells)
+            }.value
+            guard let self, self.viewGeneration == gen else { return }
+            // Animate small changes only; re-animating thousands of cells would stutter.
+            let small = !self.flat.isEmpty && abs(view.flat.count - self.flat.count) <= 24
+                && view.flat.count < 2_000
+            if small {
+                withAnimation(.fluid) {
                     self.sections = view.sections
                     self.flat = view.flat
                 }
+            } else {
+                self.sections = view.sections
+                self.flat = view.flat
             }
         }
     }
@@ -833,13 +880,15 @@ final class LibraryStore {
         guard syncTasks[account.id] == nil else { return }
         syncStates[account.id] = .syncing(0)
         let cursor = cursors[account.id]
+        let accountID = account.id
+        let emit: SyncEmit = { @MainActor [weak self] batch in
+            self?.apply(batch, accountID: accountID)
+        }
 
         syncTasks[account.id] = Task { [weak self] in
             let provider = Providers.make(account.kind)
             do {
-                let outcome = try await provider.sync(account: account, cursor: cursor) { batch in
-                    await self?.apply(batch, accountID: account.id)
-                }
+                let outcome = try await provider.sync(account: account, cursor: cursor, emit: emit)
                 self?.finishSync(account, outcome: outcome)
             } catch {
                 if Task.isCancelled || error is CancellationError {
@@ -1032,7 +1081,16 @@ final class LibraryStore {
     func selectAll() { selectedIDs = Set(flat.map(\.id)) }
     func clearSelection() { selectedIDs = [] }
 
-    var selectedItems: [MediaItem] { flat.filter { selectedIDs.contains($0.id) } }
+    var selectedItems: [MediaItem] {
+        guard !selectedIDs.isEmpty else { return [] }
+        if selectedIDs.count == 1, let id = selectedIDs.first, let idx = flatIndex[id] {
+            return [flat[idx]]
+        }
+        if selectedIDs.count * 4 < flat.count {
+            return selectedIDs.compactMap { flatIndex[$0] }.sorted().map { flat[$0] }
+        }
+        return flat.filter { selectedIDs.contains($0.id) }
+    }
 
     /// Right-clicking a selected item acts on the whole selection; otherwise just that item.
     func targets(for item: MediaItem) -> [MediaItem] {
@@ -1295,12 +1353,17 @@ final class LibraryStore {
     }
 
     func confirmFace(_ faceID: String, for personID: String) async {
+        await confirmFaces([faceID], for: personID)
+    }
+
+    func confirmFaces(_ faceIDs: [String], for personID: String) async {
+        guard !faceIDs.isEmpty else { return }
         applyPeopleTask?.cancel()
-        optimisticallyConfirm(faceID, for: personID)
+        optimisticallyConfirmFaces(faceIDs, for: personID)
         let gen = peopleGeneration
         let ids = allPhotoIDs
-        let updated = await InsightsEngine.shared.confirmFaceAndRecalibrate(
-            faceID,
+        let updated = await InsightsEngine.shared.confirmFacesAndRecalibrate(
+            faceIDs,
             for: personID,
             existingItemIDs: ids
         )
@@ -1314,19 +1377,25 @@ final class LibraryStore {
     }
 
     func rejectFace(_ faceID: String, from personID: String) async {
+        await rejectFaces([faceID], from: personID)
+    }
+
+    func rejectFaces(_ faceIDs: [String], from personID: String) async {
+        guard !faceIDs.isEmpty else { return }
         applyPeopleTask?.cancel()
+        let dropSet = Set(faceIDs)
         var survivorID: String?
         if let person = person(withID: personID),
            person.calibration.confirmedFaceIDs.isEmpty,
-           faceID == personID,
-           let survivor = person.members.first(where: { $0.faceID != faceID }) {
+           dropSet.contains(personID),
+           let survivor = person.members.first(where: { !dropSet.contains($0.faceID) }) {
             survivorID = survivor.faceID
         }
-        optimisticallyReject(faceID, from: personID)
+        optimisticallyRejectFaces(faceIDs, from: personID)
         let gen = peopleGeneration
         let ids = allPhotoIDs
-        let updated = await InsightsEngine.shared.rejectFaceAndRecalibrate(
-            faceID,
+        let updated = await InsightsEngine.shared.rejectFacesAndRecalibrate(
+            faceIDs,
             from: personID,
             confirmingSurvivor: survivorID,
             existingItemIDs: ids
@@ -1341,14 +1410,20 @@ final class LibraryStore {
     }
 
     func skipDoubt(_ faceID: String, for personID: String) async {
+        await skipDoubts([faceID], for: personID)
+    }
+
+    func skipDoubts(_ faceIDs: [String], for personID: String) async {
+        guard !faceIDs.isEmpty else { return }
         peopleGeneration += 1
+        let skipSet = Set(faceIDs)
         if let idx = people.firstIndex(where: { $0.id == personID }) {
-            people[idx].doubts.removeAll { $0.faceID == faceID }
-            if !people[idx].calibration.skippedFaceIDs.contains(faceID) {
+            people[idx].doubts.removeAll { skipSet.contains($0.faceID) }
+            for faceID in faceIDs where !people[idx].calibration.skippedFaceIDs.contains(faceID) {
                 people[idx].calibration.skippedFaceIDs.append(faceID)
             }
         }
-        await InsightsEngine.shared.skipDoubt(faceID, for: personID)
+        await InsightsEngine.shared.skipDoubts(faceIDs, for: personID)
     }
 
     func toggleReferenceFace(_ faceID: String, for personID: String) async {
@@ -1417,25 +1492,34 @@ final class LibraryStore {
         }
     }
 
-    private func optimisticallyConfirm(_ faceID: String, for personID: String) {
+    private func optimisticallyConfirmFaces(_ faceIDs: [String], for personID: String) {
         peopleGeneration += 1
         guard let idx = people.firstIndex(where: { $0.id == personID }) else { return }
-        var confirmedItemID: String?
-        if let doubt = people[idx].doubts.first(where: { $0.faceID == faceID }),
-           !people[idx].members.contains(where: { $0.faceID == faceID }) {
-            confirmedItemID = doubt.itemID
-            people[idx].members.append(PersonFaceMember(
-                faceID: doubt.faceID, itemID: doubt.itemID, faceRect: doubt.faceRect,
-                frameTime: doubt.frameTime,
-                distance: doubt.distance, quality: 0.4, yaw: 0,
-                isReference: false, isConfirmed: true
-            ))
-            if !people[idx].itemIDs.contains(doubt.itemID) {
+        let confirmSet = Set(faceIDs)
+        var confirmedItemIDs = Set<String>()
+        var existingMemberIDs = Set(people[idx].members.map(\.faceID))
+        var existingItemIDs = Set(people[idx].itemIDs)
+        var existingConfirmedIDs = Set(people[idx].calibration.confirmedFaceIDs)
+
+        for doubt in people[idx].doubts where confirmSet.contains(doubt.faceID) {
+            confirmedItemIDs.insert(doubt.itemID)
+            if !existingMemberIDs.contains(doubt.faceID) {
+                people[idx].members.append(PersonFaceMember(
+                    faceID: doubt.faceID, itemID: doubt.itemID, faceRect: doubt.faceRect,
+                    frameTime: doubt.frameTime,
+                    distance: doubt.distance, quality: 0.4, yaw: 0,
+                    isReference: false, isConfirmed: true
+                ))
+                existingMemberIDs.insert(doubt.faceID)
+            }
+            if existingItemIDs.insert(doubt.itemID).inserted {
                 people[idx].itemIDs.append(doubt.itemID)
             }
-        } else if let mIdx = people[idx].members.firstIndex(where: { $0.faceID == faceID }) {
+        }
+
+        for mIdx in people[idx].members.indices where confirmSet.contains(people[idx].members[mIdx].faceID) {
             let m = people[idx].members[mIdx]
-            confirmedItemID = m.itemID
+            confirmedItemIDs.insert(m.itemID)
             people[idx].members[mIdx] = PersonFaceMember(
                 faceID: m.faceID, itemID: m.itemID, faceRect: m.faceRect,
                 frameTime: m.frameTime,
@@ -1443,29 +1527,32 @@ final class LibraryStore {
                 isReference: m.isReference, isConfirmed: true
             )
         }
+
         people[idx].doubts.removeAll { doubt in
-            if doubt.faceID == faceID { return true }
-            if let confirmedItemID, doubt.itemID == confirmedItemID {
+            if confirmSet.contains(doubt.faceID) { return true }
+            if confirmedItemIDs.contains(doubt.itemID) {
                 return doubt.frameTime != nil || doubt.distance > 0.25 || !doubt.isCurrentlyInGroup
             }
             return false
         }
-        if !people[idx].calibration.confirmedFaceIDs.contains(faceID) {
+        for faceID in faceIDs where existingConfirmedIDs.insert(faceID).inserted {
             people[idx].calibration.confirmedFaceIDs.append(faceID)
         }
         people[idx].calibration.isCalibrated = true
     }
 
-    private func optimisticallyReject(_ faceID: String, from personID: String) {
+    private func optimisticallyRejectFaces(_ faceIDs: [String], from personID: String) {
         peopleGeneration += 1
         guard let idx = people.firstIndex(where: { $0.id == personID }) else { return }
-        people[idx].doubts.removeAll { $0.faceID == faceID }
-        people[idx].members.removeAll { $0.faceID == faceID }
+        let dropSet = Set(faceIDs)
+        people[idx].doubts.removeAll { dropSet.contains($0.faceID) }
+        people[idx].members.removeAll { dropSet.contains($0.faceID) }
         let remainingItems = Set(people[idx].members.map(\.itemID))
         people[idx].itemIDs = people[idx].itemIDs.filter { remainingItems.contains($0) }
-        people[idx].calibration.confirmedFaceIDs.removeAll { $0 == faceID }
-        people[idx].calibration.referenceFaceIDs.removeAll { $0 == faceID }
-        if !people[idx].calibration.rejectedFaceIDs.contains(faceID) {
+        people[idx].calibration.confirmedFaceIDs.removeAll { dropSet.contains($0) }
+        people[idx].calibration.referenceFaceIDs.removeAll { dropSet.contains($0) }
+        var existingRejected = Set(people[idx].calibration.rejectedFaceIDs)
+        for faceID in faceIDs where existingRejected.insert(faceID).inserted {
             people[idx].calibration.rejectedFaceIDs.append(faceID)
         }
         people[idx].calibration.isCalibrated = true
@@ -1643,9 +1730,7 @@ final class LibraryStore {
             if !faceIDs.contains(d.faceID) { faceIDs.append(d.faceID) }
         }
         guard !faceIDs.isEmpty else { return }
-        for fid in faceIDs {
-            await InsightsEngine.shared.confirmFace(fid, for: personID)
-        }
+        await InsightsEngine.shared.confirmFaces(faceIDs, for: personID)
         await applyPeople()
     }
 
@@ -1846,10 +1931,10 @@ final class LibraryStore {
         if let current = onlineVideoScanProgress, !current.isFinished, insightsTask != nil {
             return
         }
-        let accountsByID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let accountsMap = accountsByID
         let onlineVideos = index.items.filter { item in
             guard item.kind == .video else { return false }
-            let account = accountsByID[item.accountID]
+            let account = accountsMap[item.accountID]
             return VideoFrameService.localDownloadedURL(for: item, account: account) == nil
         }
         guard !onlineVideos.isEmpty else {
@@ -1945,9 +2030,9 @@ final class LibraryStore {
     }
 
     private func enrichLocalMetadata() async -> [MediaItem] {
-        let accountsByID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let accountsMap = accountsByID
         let candidates: [(item: MediaItem, account: Account)] = index.items.compactMap { item in
-            guard let acct = accountsByID[item.accountID], acct.kind == .local else { return nil }
+            guard let acct = accountsMap[item.accountID], acct.kind == .local else { return nil }
             guard (item.metadataVersion ?? 0) < LocalFolderProvider.currentMetadataVersion else { return nil }
             return (item, acct)
         }
@@ -2027,7 +2112,7 @@ final class LibraryStore {
         guard !index.items.isEmpty else { return }
         let items = await enrichLocalMetadata()
         guard !items.isEmpty, !Task.isCancelled else { return }
-        let accountsByID = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let accountsByID = self.accountsByID
 
         let setStatus: @Sendable (String?) async -> Void = { @MainActor [weak self] status in
             self?.insightsStatus = status
@@ -2303,17 +2388,18 @@ final class LibraryStore {
         isScanningDuplicates = true
         duplicateProgress = "Scanning…"
 
+        let onProgress: @Sendable (Int, Int, String) async -> Void = { @MainActor [weak self] _, _, status in
+            guard let self, self.duplicateGeneration == gen else { return }
+            self.duplicateProgress = status
+        }
+
         duplicateScanTask = Task { @MainActor [weak self] in
             let groups = await DuplicateEngine.shared.find(
                 items: items,
                 accounts: accts,
-                options: options
-            ) { [weak self] _, _, status in
-                await MainActor.run {
-                    guard let self, self.duplicateGeneration == gen else { return }
-                    self.duplicateProgress = status
-                }
-            }
+                options: options,
+                progress: onProgress
+            )
             guard !Task.isCancelled, let self, self.duplicateGeneration == gen else { return }
             self.duplicateGroups = groups.filter { !dismissed.contains($0.id) }
             self.isScanningDuplicates = false

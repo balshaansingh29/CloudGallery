@@ -7,8 +7,38 @@ import Observation
 import UniformTypeIdentifiers
 
 enum Hashing {
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
+    static func hexString<S: Sequence>(_ bytes: S) -> String where S.Element == UInt8 {
+        var out: [UInt8] = []
+        out.reserveCapacity(64)
+        for byte in bytes {
+            out.append(hexDigits[Int(byte >> 4)])
+            out.append(hexDigits[Int(byte & 0x0f)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
     static func sha256Hex(_ s: String) -> String {
-        SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
+        hexString(SHA256.hash(data: Data(s.utf8)))
+    }
+}
+
+private final class SendableImageCache: @unchecked Sendable {
+    let raw = NSCache<NSString, NSImage>()
+
+    init(countLimit: Int, totalCostLimit: Int) {
+        raw.countLimit = countLimit
+        raw.totalCostLimit = totalCostLimit
+    }
+
+    func object(forKey key: String) -> NSImage? {
+        raw.object(forKey: key as NSString)
+    }
+
+    func setObject(_ image: NSImage, forKey key: String) {
+        let cost = max(1, Int(image.size.width * image.size.height * 4))
+        raw.setObject(image, forKey: key as NSString, cost: cost)
     }
 }
 
@@ -47,7 +77,7 @@ actor Throttle {
 actor ThumbnailService {
     static let shared = ThumbnailService()
 
-    private let cache = NSCache<NSString, NSImage>()
+    private nonisolated let cache = SendableImageCache(countLimit: 2000, totalCostLimit: 256 * 1024 * 1024)
     private var inflight: [String: Task<NSImage?, Never>] = [:]
     private var interest: [String: Int] = [:]
     private let throttle = Throttle(limit: 8)
@@ -57,12 +87,15 @@ actor ThumbnailService {
         let dir = AppPaths.caches.appendingPathComponent("thumbs", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         directory = dir
-        cache.totalCostLimit = 256 * 1024 * 1024      // decoded pixels, not item count
+    }
+
+    nonisolated func cachedImage(for item: MediaItem) -> NSImage? {
+        cache.object(forKey: Self.key(for: item))
     }
 
     func image(for item: MediaItem, account: Account?, maxPixel: Int = 480) async -> NSImage? {
         let key = Self.key(for: item)
-        if let hit = cache.object(forKey: key as NSString) { return hit }
+        if let hit = cache.object(forKey: key) { return hit }
 
         interest[key, default: 0] += 1
         let task: Task<NSImage?, Never>
@@ -91,8 +124,7 @@ actor ThumbnailService {
         inflight[key] = nil
         interest[key] = nil
         if let image {
-            cache.setObject(image, forKey: key as NSString,
-                            cost: Int(image.size.width * image.size.height * 4))
+            cache.setObject(image, forKey: key)
         }
     }
 
@@ -116,7 +148,7 @@ actor ThumbnailService {
         directory: URL, throttle: Throttle
     ) async -> NSImage? {
         let file = directory.appendingPathComponent(Hashing.sha256Hex(key) + ".jpg")
-        if let data = try? Data(contentsOf: file),
+        if let data = try? Data(contentsOf: file, options: .mappedIfSafe),
            let img = ImageDecoding.downsampled(data: data, maxPixel: maxPixel) { return img }
         guard let account else { return nil }
 
@@ -301,7 +333,7 @@ actor CloudPlaceholderEvictor {
 actor VideoFrameService {
     static let shared = VideoFrameService()
 
-    private let cache = NSCache<NSString, NSImage>()
+    private nonisolated let cache = SendableImageCache(countLimit: 800, totalCostLimit: 128 * 1024 * 1024)
     private var inflight: [String: Task<NSImage?, Never>] = [:]
     nonisolated let diskDirectory: URL
 
@@ -309,7 +341,13 @@ actor VideoFrameService {
         let dir = AppPaths.caches.appendingPathComponent("thumbs", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         diskDirectory = dir
-        cache.totalCostLimit = 128 * 1024 * 1024
+    }
+
+    nonisolated func cachedImage(for item: MediaItem, frameTime: Double?, maxPixel: Int = 960) -> NSImage? {
+        guard let frameTime, item.kind == .video else {
+            return ThumbnailService.shared.cachedImage(for: item)
+        }
+        return cache.object(forKey: Self.frameCacheKey(item: item, frameTime: frameTime, maxPixel: maxPixel))
     }
 
     nonisolated static func isCloudPlaceholder(url: URL) -> Bool {
@@ -523,7 +561,7 @@ actor VideoFrameService {
     func cacheFrame(_ cgImage: CGImage, for item: MediaItem, frameTime: Double, maxPixel: Int = 960) {
         let key = Self.frameCacheKey(item: item, frameTime: frameTime, maxPixel: maxPixel)
         let ns = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        cache.setObject(ns, forKey: key as NSString, cost: Int(ns.size.width * ns.size.height * 4))
+        cache.setObject(ns, forKey: key)
         if (UserDefaults.standard.object(forKey: "cacheThumbnailsOnDisk") as? Bool) ?? true,
            let jpeg = ImageEncoding.jpeg(cgImage, quality: 0.82) {
             let dest = diskFrameURL(for: key)
@@ -541,7 +579,7 @@ actor VideoFrameService {
         }
 
         let key = Self.frameCacheKey(item: item, frameTime: frameTime, maxPixel: maxPixel)
-        if let hit = cache.object(forKey: key as NSString) { return hit }
+        if let hit = cache.object(forKey: key) { return hit }
 
         let diskURL = diskFrameURL(for: key)
         // Also check the standard 960px cached scan frame if a higher maxPixel wasn't cached yet.
@@ -556,13 +594,13 @@ actor VideoFrameService {
         } else {
             let cacheOnDisk = (UserDefaults.standard.object(forKey: "cacheThumbnailsOnDisk") as? Bool) ?? true
             task = Task.detached(priority: .utility) { [weak self] in
-                if let data = try? Data(contentsOf: diskURL),
+                if let data = try? Data(contentsOf: diskURL, options: .mappedIfSafe),
                    let img = ImageDecoding.downsampled(data: data, maxPixel: maxPixel) {
                     await self?.finish(key: key, image: img)
                     return img
                 }
                 if scanDiskURL != diskURL,
-                   let data = try? Data(contentsOf: scanDiskURL),
+                   let data = try? Data(contentsOf: scanDiskURL, options: .mappedIfSafe),
                    let img = ImageDecoding.downsampled(data: data, maxPixel: maxPixel) {
                     await self?.finish(key: key, image: img)
                     return img
@@ -622,8 +660,7 @@ actor VideoFrameService {
     private func finish(key: String, image: NSImage?) {
         inflight[key] = nil
         if let image {
-            cache.setObject(image, forKey: key as NSString,
-                            cost: Int(image.size.width * image.size.height * 4))
+            cache.setObject(image, forKey: key)
         }
     }
 
@@ -950,8 +987,9 @@ private actor CacheCoordinator {
 
     private func scheduleGraceTrim() {
         guard graceTrimTask == nil else { return }
+        let delay = self.graceDelayNs
         graceTrimTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: graceDelayNs)
+            try? await Task.sleep(nanoseconds: delay)
             guard !Task.isCancelled, let self else { return }
             await self.clearGraceTaskAndEvaluate()
         }
