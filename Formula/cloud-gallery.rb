@@ -1,8 +1,8 @@
 class CloudGallery < Formula
   desc "Stream-first photo browser for OneDrive, Google Drive, Dropbox & folders"
   homepage "https://github.com/balshaansingh29/CloudGallery"
-  url "https://github.com/balshaansingh29/CloudGallery/archive/refs/tags/v1.3.1.tar.gz"
-  sha256 "fc02f07caa28eef819734e948391c96f6f0456ff50b61be07ab46674523d7c4b"
+  url "https://github.com/balshaansingh29/CloudGallery/archive/refs/tags/v1.4.tar.gz"
+  sha256 "917be5ddb797b0bc12ce3865a0cb3c2480e47c7d56ebbd1d226c06a85874493a"
   head "https://github.com/balshaansingh29/CloudGallery.git", branch: "main"
 
   depends_on xcode: ["15.0", :build]
