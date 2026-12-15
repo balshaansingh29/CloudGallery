@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MenuBarStatusLabel: View {
     @Environment(LibraryStore.self) private var store
+    @Environment(\.openWindow) private var openWindow
     @State private var backup = BackupManager.shared
     @State private var updater = AppUpdater.shared
 
@@ -31,19 +32,6 @@ struct MenuBarStatusLabel: View {
         return "photo.on.rectangle"
     }
 
-    private var compactText: String? {
-        if backup.state == .backingUp, let prog = backup.progress {
-            return "\(Int((prog.fraction * 100).rounded()))%"
-        }
-        if backup.offlineCacheState == .caching, let prog = backup.offlineCacheProgress {
-            return "\(Int((prog.fraction * 100).rounded()))%"
-        }
-        if case .downloading(_, let fraction) = updater.state {
-            return "\(Int((fraction * 100).rounded()))%"
-        }
-        return nil
-    }
-
     private var activeOtherProcessSymbol: String? {
         if store.busyMessage != nil { return "arrow.up.doc" }
         if let face = store.faceScanProgress { return face.symbol }
@@ -60,13 +48,20 @@ struct MenuBarStatusLabel: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: iconSymbol)
-            if let compactText {
-                Text(compactText)
-                    .font(.caption2.monospacedDigit())
+        Image(systemName: iconSymbol)
+            .onReceive(NotificationCenter.default.publisher(for: .cloudGalleryOpenMainWindow)) { _ in
+                NSApp.activate(ignoringOtherApps: true)
+                if let mainWin = updater.mainWindow, mainWin.isVisible || mainWin.isMiniaturized {
+                    if mainWin.isMiniaturized { mainWin.deminiaturize(nil) }
+                    mainWin.makeKeyAndOrderFront(nil)
+                } else {
+                    openWindow(id: "main")
+                    DispatchQueue.main.async {
+                        NSApp.activate(ignoringOtherApps: true)
+                        updater.mainWindow?.makeKeyAndOrderFront(nil)
+                    }
+                }
             }
-        }
     }
 }
 
@@ -608,12 +603,14 @@ struct MenuBarPopoverView: View {
         if let mainWin = updater.mainWindow, mainWin.isVisible || mainWin.isMiniaturized {
             if mainWin.isMiniaturized { mainWin.deminiaturize(nil) }
             mainWin.makeKeyAndOrderFront(nil)
+            mainWin.orderFrontRegardless()
             action?()
         } else {
             openWindow(id: "main")
             DispatchQueue.main.async {
                 NSApp.activate(ignoringOtherApps: true)
                 updater.mainWindow?.makeKeyAndOrderFront(nil)
+                updater.mainWindow?.orderFrontRegardless()
                 action?()
             }
         }
@@ -626,6 +623,7 @@ struct MenuBarPopoverView: View {
         DispatchQueue.main.async {
             NSApp.activate(ignoringOtherApps: true)
             updater.settingsWindow?.makeKeyAndOrderFront(nil)
+            updater.settingsWindow?.orderFrontRegardless()
         }
     }
 }

@@ -4,8 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-1.5}"
-BUILD_NUMBER="${BUILD_NUMBER:-12}"
+VERSION="${VERSION:-1.5.1}"
+BUILD_NUMBER="${BUILD_NUMBER:-13}"
 
 swift build -c release
 BIN="$(swift build -c release --show-bin-path)/CloudGallery"

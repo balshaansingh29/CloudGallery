@@ -55,6 +55,8 @@ private struct GeneralSettings: View {
     @AppStorage("confirmBeforeTrash") private var confirmBeforeTrash = true
     @AppStorage("showMenuBarExtra") private var showMenuBarExtra = true
     @AppStorage("keepRunningInMenuBar") private var keepRunningInMenuBar = false
+    @AppStorage("hideDockIconInMenuBar") private var hideDockIconInMenuBar = false
+    @State private var loginItem = LoginItemManager.shared
 
     var body: some View {
         Form {
@@ -82,10 +84,64 @@ private struct GeneralSettings: View {
                 }
             }
 
+            Section("Startup") {
+                Toggle(
+                    "Launch at login",
+                    isOn: Binding(
+                        get: { loginItem.isEnabled },
+                        set: { loginItem.setEnabled($0) }
+                    )
+                )
+                if loginItem.requiresApproval {
+                    HStack(spacing: 8) {
+                        Text("Allow Cloud Gallery in System Settings → Login Items to finish setup.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Open Settings…") {
+                            loginItem.openLoginItemsSettings()
+                        }
+                        .controlSize(.mini)
+                    }
+                } else if let error = loginItem.lastError {
+                    HStack(spacing: 8) {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        if loginItem.isRunningAsAppBundle {
+                            Button("Login Items…") {
+                                loginItem.openLoginItemsSettings()
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
+                } else if !loginItem.isRunningAsAppBundle {
+                    Text("Install CloudGallery.app into Applications to register as a macOS login item.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Automatically opens Cloud Gallery when you log in to your Mac.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section("Menu Bar") {
                 Toggle("Show status icon in the macOS menu bar", isOn: $showMenuBarExtra)
+                    .onChange(of: showMenuBarExtra) { _, _ in
+                        AppActivationPolicy.syncFromDefaults(keepFocusOnWindow: AppUpdater.shared.settingsWindow)
+                    }
                 Toggle("Keep running in menu bar when the main window closes", isOn: $keepRunningInMenuBar)
+                    .disabled(!showMenuBarExtra || hideDockIconInMenuBar)
+                Toggle("Hide Dock icon when in menu bar", isOn: $hideDockIconInMenuBar)
                     .disabled(!showMenuBarExtra)
+                    .onChange(of: hideDockIconInMenuBar) { _, newValue in
+                        if newValue && !keepRunningInMenuBar {
+                            keepRunningInMenuBar = true
+                        }
+                        AppActivationPolicy.syncFromDefaults(keepFocusOnWindow: AppUpdater.shared.settingsWindow)
+                    }
                 Text("Shows live cloud sync, Drive Backup, offline pre-cache, and background scan status from the menu bar.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -102,11 +158,14 @@ private struct GeneralSettings: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            loginItem.refresh()
+        }
     }
 
     private func restore() {
         let keys = ["defaultGrouping", "defaultThumbSize", "autoSyncMinutes", "confirmBeforeTrash",
-                    "showMenuBarExtra", "keepRunningInMenuBar",
+                    "showMenuBarExtra", "keepRunningInMenuBar", "hideDockIconInMenuBar",
                     "gridSpacing", "gridCornerRadius", "reduceAnimations", "glassIntensity", "glassTint"]
         keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
         defaultGrouping = Grouping.month.rawValue
@@ -115,6 +174,11 @@ private struct GeneralSettings: View {
         confirmBeforeTrash = true
         showMenuBarExtra = true
         keepRunningInMenuBar = false
+        hideDockIconInMenuBar = false
+        AppActivationPolicy.syncFromDefaults(keepFocusOnWindow: AppUpdater.shared.settingsWindow)
+        if loginItem.isEnabled {
+            loginItem.setEnabled(false)
+        }
     }
 }
 

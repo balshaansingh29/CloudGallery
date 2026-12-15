@@ -1,5 +1,104 @@
 import AppKit
+import Observation
+import ServiceManagement
 import SwiftUI
+
+extension Notification.Name {
+    static let cloudGalleryOpenMainWindow = Notification.Name("cloudGalleryOpenMainWindow")
+}
+
+@MainActor
+enum AppActivationPolicy {
+    static let showMenuBarKey = "showMenuBarExtra"
+    static let keepRunningKey = "keepRunningInMenuBar"
+    static let hideDockKey = "hideDockIconInMenuBar"
+
+    static var shouldHideDockIcon: Bool {
+        let defaults = UserDefaults.standard
+        let showMenuBar = defaults.object(forKey: showMenuBarKey) as? Bool ?? true
+        let hideDock = defaults.bool(forKey: hideDockKey)
+        return showMenuBar && hideDock
+    }
+
+    static var shouldKeepRunningOnClose: Bool {
+        let defaults = UserDefaults.standard
+        let showMenuBar = defaults.object(forKey: showMenuBarKey) as? Bool ?? true
+        let keepRunning = defaults.object(forKey: keepRunningKey) as? Bool ?? false
+        let hideDock = defaults.bool(forKey: hideDockKey)
+        return showMenuBar && (keepRunning || hideDock)
+    }
+
+    static func syncFromDefaults(keepFocusOnWindow window: NSWindow? = nil) {
+        let target: NSApplication.ActivationPolicy = shouldHideDockIcon ? .accessory : .regular
+        guard NSApp.activationPolicy() != target else { return }
+
+        let targetWindow = window ?? NSApp.keyWindow
+        let wasActive = NSApp.isActive
+        NSApp.setActivationPolicy(target)
+
+        DispatchQueue.main.async {
+            if wasActive || target == .regular {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            targetWindow?.makeKeyAndOrderFront(nil)
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class LoginItemManager {
+    static let shared = LoginItemManager()
+
+    private(set) var status: SMAppService.Status = .notRegistered
+    var lastError: String?
+
+    var isRunningAsAppBundle: Bool {
+        Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+    }
+
+    var isEnabled: Bool {
+        status == .enabled || status == .requiresApproval
+    }
+
+    var requiresApproval: Bool {
+        status == .requiresApproval
+    }
+
+    private init() {
+        refresh()
+    }
+
+    func refresh() {
+        status = SMAppService.mainApp.status
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        lastError = nil
+        do {
+            if enabled {
+                if status != .enabled {
+                    try SMAppService.mainApp.register()
+                }
+            } else {
+                if status == .enabled || status == .requiresApproval {
+                    try SMAppService.mainApp.unregister()
+                }
+            }
+        } catch {
+            if !isRunningAsAppBundle {
+                lastError = "Launch at Login requires running CloudGallery.app."
+            } else {
+                lastError = error.localizedDescription
+            }
+        }
+        refresh()
+    }
+
+    func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+}
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuObserver: NSObjectProtocol?
@@ -7,9 +106,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var splitObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Lets the app come to the front and get a menu bar even when launched via `swift run`.
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        // Lets the app appear in the Dock/menu bar cleanly (or stay menu-bar-only if Hide Dock Icon is enabled).
+        AppActivationPolicy.syncFromDefaults()
+        if NSApp.activationPolicy() == .regular {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        LoginItemManager.shared.refresh()
         stripServicesMenu()
         WindowChrome.configureAllWindows()
         DispatchQueue.main.async { [weak self] in
@@ -47,14 +149,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        AppActivationPolicy.syncFromDefaults()
+        LoginItemManager.shared.refresh()
         stripServicesMenu()
         WindowChrome.configureAllWindows()
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            NotificationCenter.default.post(name: .cloudGalleryOpenMainWindow, object: nil)
+        }
+        return true
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        let showMenuBar = UserDefaults.standard.object(forKey: "showMenuBarExtra") as? Bool ?? true
-        let keepRunning = UserDefaults.standard.object(forKey: "keepRunningInMenuBar") as? Bool ?? false
-        return !(showMenuBar && keepRunning)
+        !AppActivationPolicy.shouldKeepRunningOnClose
     }
 
     func applicationWillTerminate(_ notification: Notification) {
