@@ -550,6 +550,8 @@ struct SidebarView: View {
                             SidebarProgressView(progress: progress)
                             if progress.id == "backup" {
                                 BackupQuickControlButton(backup: store.backup)
+                            } else if progress.id == "backupOfflineCache" {
+                                OfflineCacheQuickControlButton(backup: store.backup)
                             }
                         }
                         .padding(.trailing, 10)
@@ -768,6 +770,24 @@ private struct BackupQuickControlButton: View {
     }
 }
 
+private struct OfflineCacheQuickControlButton: View {
+    let backup: BackupManager
+
+    var body: some View {
+        if backup.offlineCacheState == .caching {
+            Button {
+                backup.pauseOfflineCaching()
+            } label: {
+                Image(systemName: "pause.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Pause Offline Pre-Caching")
+        }
+    }
+}
+
 private struct ExpandedProcessesCard: View {
     @Environment(LibraryStore.self) private var store
     let processes: [ActivityProgress]
@@ -809,6 +829,8 @@ private struct ExpandedProcessesCard: View {
                             Spacer(minLength: 4)
                             if process.id == "backup" {
                                 BackupQuickControlButton(backup: store.backup)
+                            } else if process.id == "backupOfflineCache" {
+                                OfflineCacheQuickControlButton(backup: store.backup)
                             }
                             if let fraction = process.fraction {
                                 Text("\(Int((fraction * 100).rounded()))%")

@@ -600,6 +600,15 @@ final class LibraryStore {
                 fraction: video.fraction
             ))
         }
+        if isOptimizingFaceData {
+            list.append(ActivityProgress(
+                id: "faceOptimization",
+                label: "Optimising faces \(Int((faceOptimizationProgress * 100).rounded()))%",
+                detail: faceOptimizationStage ?? "Optimising face database…",
+                symbol: "sparkles",
+                fraction: faceOptimizationProgress
+            ))
+        }
         if isScanningDuplicates {
             list.append(ActivityProgress(
                 id: "duplicates",
@@ -611,6 +620,9 @@ final class LibraryStore {
         }
         if let backupProgress = backup.sidebarProgress {
             list.append(backupProgress)
+        }
+        if let offlineCacheProgress = backup.offlineCacheSidebarProgress {
+            list.append(offlineCacheProgress)
         }
         return list
     }

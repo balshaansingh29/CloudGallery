@@ -53,6 +53,8 @@ private struct GeneralSettings: View {
     @AppStorage("defaultThumbSize") private var defaultThumbSize = 160.0
     @AppStorage("autoSyncMinutes") private var autoSyncMinutes = 5
     @AppStorage("confirmBeforeTrash") private var confirmBeforeTrash = true
+    @AppStorage("showMenuBarExtra") private var showMenuBarExtra = true
+    @AppStorage("keepRunningInMenuBar") private var keepRunningInMenuBar = false
 
     var body: some View {
         Form {
@@ -80,6 +82,15 @@ private struct GeneralSettings: View {
                 }
             }
 
+            Section("Menu Bar") {
+                Toggle("Show status icon in the macOS menu bar", isOn: $showMenuBarExtra)
+                Toggle("Keep running in menu bar when the main window closes", isOn: $keepRunningInMenuBar)
+                    .disabled(!showMenuBarExtra)
+                Text("Shows live cloud sync, Drive Backup, offline pre-cache, and background scan status from the menu bar.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Deleting") {
                 Toggle("Ask before moving items to the Trash", isOn: $confirmBeforeTrash)
                 Text("Deleted items always go to the macOS Trash, so they can be put back.")
@@ -95,12 +106,15 @@ private struct GeneralSettings: View {
 
     private func restore() {
         let keys = ["defaultGrouping", "defaultThumbSize", "autoSyncMinutes", "confirmBeforeTrash",
+                    "showMenuBarExtra", "keepRunningInMenuBar",
                     "gridSpacing", "gridCornerRadius", "reduceAnimations", "glassIntensity", "glassTint"]
         keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
         defaultGrouping = Grouping.month.rawValue
         defaultThumbSize = 160
         autoSyncMinutes = 5
         confirmBeforeTrash = true
+        showMenuBarExtra = true
+        keepRunningInMenuBar = false
     }
 }
 

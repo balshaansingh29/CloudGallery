@@ -240,6 +240,14 @@ extension View {
 @MainActor
 enum WindowChrome {
     static func configure(_ window: NSWindow) {
+        if window is NSPanel { return }
+        guard window.styleMask.contains(.titled) else { return }
+        let className = NSStringFromClass(type(of: window))
+        if className.contains("StatusBar")
+            || className.contains("MenuBar")
+            || className.contains("Popover") {
+            return
+        }
         if window.titlebarSeparatorStyle != .none {
             window.titlebarSeparatorStyle = .none
         }

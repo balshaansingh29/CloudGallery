@@ -40,16 +40,20 @@ struct BackupSettingsForm: View {
                 statusAndChangesSection
             }
             optionsSection
+            offlineCacheSection
             if backup.hasDestination {
                 maintenanceSection
             }
         }
         .formStyle(.grouped)
         .animation(.easeOut(duration: 0.2), value: backup.state)
+        .animation(.easeOut(duration: 0.2), value: backup.offlineCacheState)
         .onAppear {
-            backup.refreshDriveInfoSync()
-            if backup.hasDestination && !backup.state.isBusy {
-                backup.scanForChanges(force: false)
+            Task {
+                await backup.refreshDriveInfoAsync()
+                if backup.hasDestination && !backup.state.isBusy {
+                    backup.scanForChanges(force: false)
+                }
             }
         }
         .alert("Reset Backup History?", isPresented: $showResetAlert) {
@@ -370,6 +374,134 @@ struct BackupSettingsForm: View {
         }
     }
 
+    private static let offlineCachePresetsMB: [(label: String, mb: Int)] = [
+        ("Off", 0),
+        ("500 MB", 500),
+        ("1 GB", 1_000),
+        ("2 GB", 2_000),
+        ("5 GB", 5_000),
+        ("10 GB", 10_000),
+        ("25 GB", 25_000),
+        ("50 GB", 50_000),
+        ("100 GB", 100_000)
+    ]
+
+    @ViewBuilder
+    private var offlineCacheSection: some View {
+        let currentMB = backup.config.offlineCacheLimitMB
+        let hasPreset = Self.offlineCachePresetsMB.contains { $0.mb == currentMB }
+
+        Section("Offline Pre-Connect Cache") {
+            Picker(
+                "Cache limit while drive is disconnected",
+                selection: Binding(
+                    get: { backup.config.offlineCacheLimitMB },
+                    set: { backup.setOfflineCacheLimitMB($0) }
+                )
+            ) {
+                ForEach(Self.offlineCachePresetsMB, id: \.mb) { preset in
+                    Text(preset.label).tag(preset.mb)
+                }
+                if !hasPreset {
+                    let customStr = ByteCountFormatter.string(
+                        fromByteCount: Int64(currentMB) * 1_000_000,
+                        countStyle: .file
+                    )
+                    Text(customStr).tag(currentMB)
+                }
+            }
+
+            if currentMB > 0 || backup.offlineCacheBytes > 0 {
+                LabeledContent("Staged on this Mac") {
+                    let usedStr = ByteCountFormatter.string(fromByteCount: backup.offlineCacheBytes, countStyle: .file)
+                    let itemLabel = backup.offlineCacheItemCount == 1 ? "item" : "items"
+                    if backup.offlineCacheLimitBytes > 0 {
+                        let limitStr = ByteCountFormatter.string(fromByteCount: backup.offlineCacheLimitBytes, countStyle: .file)
+                        Text("\(usedStr) of \(limitStr) • \(backup.offlineCacheItemCount) \(itemLabel)")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    } else {
+                        Text("\(usedStr) • \(backup.offlineCacheItemCount) \(itemLabel)")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+
+                if backup.offlineCacheLimitBytes > 0 {
+                    let capFraction = min(1.0, Double(backup.offlineCacheBytes) / Double(max(1, backup.offlineCacheLimitBytes)))
+                    ProgressView(value: capFraction, total: 1)
+                        .progressViewStyle(.linear)
+                        .tint(accent.color)
+                }
+
+                if backup.offlineCacheState == .caching, let prog = backup.offlineCacheProgress {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ProgressView(value: prog.fraction, total: 1)
+                            .progressViewStyle(.linear)
+                            .tint(accent.color)
+                        HStack(spacing: 8) {
+                            Text(prog.currentItemName ?? "Caching pending files…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            let pct = Int((prog.fraction * 100).rounded())
+                            Text("\(prog.completedItems)/\(max(1, prog.totalItems)) (\(pct)%)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } else if backup.offlineCacheState == .pausedWaitingForCharger {
+                    Label("Offline caching is paused until this Mac is charging.", systemImage: "bolt.slash")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if case .failed(let msg) = backup.offlineCacheState {
+                    Label(msg, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                if backup.hasDestination && (!backup.isDriveConnected || backup.offlineCacheBytes > 0) {
+                    HStack(spacing: 10) {
+                        if !backup.isDriveConnected {
+                            if backup.offlineCacheState == .caching {
+                                Button {
+                                    backup.pauseOfflineCaching()
+                                } label: {
+                                    Label("Pause Caching", systemImage: "pause.fill")
+                                }
+                            } else if currentMB > 0 && backup.offlineCacheQueuedCount > 0 {
+                                Button {
+                                    backup.startOfflineCaching(userInitiated: true)
+                                } label: {
+                                    Label(
+                                        backup.offlineCacheState == .pausedByUser ? "Resume Caching" : "Cache Now",
+                                        systemImage: "icloud.and.arrow.down"
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer()
+
+                        if backup.offlineCacheBytes > 0 {
+                            Button("Clear Cache", role: .destructive) {
+                                backup.clearOfflineCache()
+                            }
+                            .disabled(backup.state == .backingUp)
+                        }
+                    }
+                }
+            }
+
+            Text("When your external drive is disconnected, Cloud Gallery pre-downloads pending cloud and library files up to this limit onto your Mac. As soon as your drive reconnects, cached files are flushed to the drive first and cleared from local cache.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     @ViewBuilder
     private var maintenanceSection: some View {
         Section("Maintenance") {
@@ -476,6 +608,13 @@ func driveBackupMenuStatusSummary(_ backup: BackupManager) -> String {
         return "\(name) — \(msg)"
     case .idle, .completed:
         if !backup.isDriveConnected {
+            if backup.offlineCacheState == .caching {
+                return "\(name) — Disconnected (pre-caching…)"
+            }
+            if backup.offlineCacheBytes > 0 {
+                let cachedStr = ByteCountFormatter.string(fromByteCount: backup.offlineCacheBytes, countStyle: .file)
+                return "\(name) — Disconnected (\(cachedStr) cached)"
+            }
             return "\(name) — Disconnected"
         }
         let pending = backup.diff.pendingActionCount(mirrorDeletions: backup.config.mirrorDeletions)
