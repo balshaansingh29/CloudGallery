@@ -21,7 +21,12 @@ struct MenuBarStatusLabel: View {
             return "externaldrive.badge.exclamationmark"
         }
         if case .paused(let reason) = backup.state, reason != .driveDisconnected {
-            return reason == .waitingForCharger ? "bolt.slash" : "pause.circle"
+            switch reason {
+            case .waitingForCharger: return "bolt.slash"
+            case .waitingForNetwork: return "wifi.slash"
+            case .waitingForUnmeteredNetwork: return "antenna.radiowaves.left.and.right.slash"
+            case .user, .driveDisconnected: return "pause.circle"
+            }
         }
         if let symbol = activeOtherProcessSymbol {
             return symbol
@@ -431,14 +436,25 @@ struct MenuBarPopoverView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-            } else if backup.offlineCacheState == .pausedWaitingForCharger {
-                Text("Pre-cache paused until Mac is charging")
+            } else if case .pausedWaitingForNetwork(let reason) = backup.offlineCacheState {
+                Text(reason == .waitingForNetwork
+                     ? "Paused — waiting for internet"
+                     : "Paused on Low Data Mode / Hotspot")
                     .font(.caption2)
                     .foregroundStyle(.orange)
+                    .lineLimit(1)
             } else if case .failed(let msg) = backup.offlineCacheState {
                 Text(msg)
                     .font(.caption2)
                     .foregroundStyle(.orange)
+                    .lineLimit(1)
+            }
+
+            if backup.offlineCacheSkippedOversizedCount > 0 {
+                let n = backup.offlineCacheSkippedOversizedCount
+                Text("\(n) pending \(n == 1 ? "file exceeds" : "files exceed") cache limit")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
         }

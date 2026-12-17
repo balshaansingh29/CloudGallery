@@ -392,20 +392,6 @@ struct PersistedCatalog: Codable {
     var ignoredFolders: [IgnoredFolder]?
 }
 
-enum CatalogFile {
-    static var url: URL { AppPaths.support.appendingPathComponent("catalog.json") }
-
-    static func read() -> PersistedCatalog? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(PersistedCatalog.self, from: data)
-    }
-
-    static func write(_ catalog: PersistedCatalog) throws {
-        let data = try JSONEncoder().encode(catalog)
-        try data.write(to: url, options: .atomic)
-    }
-}
-
 // MARK: - Store
 
 @MainActor
@@ -472,6 +458,8 @@ final class LibraryStore {
     @ObservationIgnored private var insightsGeneration = 0
     @ObservationIgnored private var isExtractingOnlineVideoFrame = false
     @ObservationIgnored private var powerMonitor: PowerSourceMonitor?
+    @ObservationIgnored private var networkObserverID: UUID?
+    @ObservationIgnored private var wasNetworkConnected = NetworkMonitor.shared.isConnected
     var showAllAlbums = false
     var showAllPeople = false
     var showAllPlaces = false
@@ -531,6 +519,9 @@ final class LibraryStore {
     @ObservationIgnored private var applyPeopleTask: Task<Void, Never>?
     @ObservationIgnored private var lastCloudSync = Date.distantPast
     @ObservationIgnored private var recentlyDeletedIDs: Set<String> = []
+    @ObservationIgnored private var dirtyCatalogIDs: Set<String> = []
+    @ObservationIgnored private var deletedCatalogIDs: Set<String> = []
+    @ObservationIgnored private var catalogNeedsFullRewrite = false
 
     // MARK: Derived helpers
 
@@ -681,7 +672,7 @@ final class LibraryStore {
 
     func load() async {
         guard !isLoaded else { return }
-        let persisted = await Task.detached(priority: .userInitiated) { CatalogFile.read() }.value
+        let persisted = await Task.detached(priority: .userInitiated) { CatalogStore.read() }.value
         if let p = persisted {
             accounts = p.accounts
             itemsByID = Dictionary(p.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -697,6 +688,19 @@ final class LibraryStore {
                 self?.backup.handlePowerSourceChanged()
             }
         }
+        if networkObserverID == nil {
+            wasNetworkConnected = NetworkMonitor.shared.isConnected
+            networkObserverID = NetworkMonitor.shared.addObserver { [weak self] in
+                guard let self else { return }
+                let nowConnected = NetworkMonitor.shared.isConnected
+                let reconnected = !self.wasNetworkConnected && nowConnected
+                self.wasNetworkConnected = nowConnected
+                self.backup.handleNetworkStateChanged()
+                if reconnected {
+                    self.syncIfStale()
+                }
+            }
+        }
         ShareExport.cleanStaging()
         rebuild()
         syncAll()
@@ -710,11 +714,24 @@ final class LibraryStore {
     /// Cheap enough to repeat: EXIF results are cached and online-only placeholders aren't read.
     func syncCloudSources() {
         lastCloudSync = .now
-        for a in accounts { sync(a) }
+        let net = NetworkMonitor.shared
+        let avoidMetered = backup.config.pauseOnLowDataOrHotspot && net.isMeteredOrConstrained
+        for a in accounts {
+            if a.kind != .local && (!net.isConnected || avoidMetered) {
+                continue
+            }
+            sync(a)
+        }
     }
 
     func syncIfStale() {
         if Date.now.timeIntervalSince(lastCloudSync) > 120 { syncCloudSources() }
+    }
+
+    private var shouldAllowBackgroundAutoSync: Bool {
+        AppActivationPolicy.shouldKeepRunningOnClose
+            || backup.config.autoBackupOnChanges
+            || backup.config.offlineCacheLimitMB > 0
     }
 
     private func startAutoSync() {
@@ -725,7 +742,10 @@ final class LibraryStore {
                 try? await Task.sleep(nanoseconds: UInt64(max(minutes, 1)) * 60_000_000_000)
                 guard let self else { return }
                 guard minutes > 0 else { continue }                           // 0 = Never
-                if NSApp.isActive { self.syncCloudSources() }   // don't poll while in the background
+                guard !self.isSyncing else { continue }
+                if NSApp.isActive || self.shouldAllowBackgroundAutoSync {
+                    self.syncCloudSources()
+                }
             }
         }
     }
@@ -736,12 +756,45 @@ final class LibraryStore {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let self else { return }
             self.saveTask = nil
-            let snapshot = PersistedCatalog(
-                accounts: self.accounts, items: Array(self.itemsByID.values),
-                cursors: self.cursors, favorites: Array(self.favorites),
-                userAlbums: self.userAlbums,
-                ignoredFolders: self.ignoredFolders.isEmpty ? nil : self.ignoredFolders)
-            await Task.detached(priority: .utility) { try? CatalogFile.write(snapshot) }.value
+            let accounts = self.accounts
+            let cursors = self.cursors
+            let favorites = Array(self.favorites)
+            let userAlbums = self.userAlbums
+            let ignored = self.ignoredFolders.isEmpty ? nil : self.ignoredFolders
+
+            let fullRewrite = self.catalogNeedsFullRewrite
+            let dirtyIDs = self.dirtyCatalogIDs
+            let deletedIDs = self.deletedCatalogIDs
+            self.catalogNeedsFullRewrite = false
+            self.dirtyCatalogIDs.removeAll()
+            self.deletedCatalogIDs.removeAll()
+
+            let delta: CatalogDelta
+            if fullRewrite {
+                delta = CatalogDelta(fullRewriteItems: Array(self.itemsByID.values))
+            } else {
+                let upserts = dirtyIDs.compactMap { self.itemsByID[$0] }
+                delta = CatalogDelta(upsertedItems: upserts, deletedItemIDs: Array(deletedIDs))
+            }
+
+            let ok = await Task.detached(priority: .utility) {
+                do {
+                    try CatalogStore.writeIncremental(
+                        accounts: accounts,
+                        cursors: cursors,
+                        favorites: favorites,
+                        userAlbums: userAlbums,
+                        ignoredFolders: ignored,
+                        delta: delta
+                    )
+                    return true
+                } catch {
+                    return false
+                }
+            }.value
+            if !ok {
+                self.catalogNeedsFullRewrite = true
+            }
         }
     }
 
@@ -872,6 +925,9 @@ final class LibraryStore {
         await Providers.make(account.kind).disconnect(account: account)
         accounts.removeAll { $0.id == account.id }
         itemsByID = itemsByID.filter { $0.value.accountID != account.id }
+        catalogNeedsFullRewrite = true
+        dirtyCatalogIDs.removeAll()
+        deletedCatalogIDs.removeAll()
         cursors[account.id] = nil
         syncStates[account.id] = nil
         ignoredFolders.removeAll { $0.accountID == account.id }
@@ -914,16 +970,32 @@ final class LibraryStore {
     }
 
     private func apply(_ batch: SyncBatch, accountID: String) {
-        for item in batch.upserts where !recentlyDeletedIDs.contains(item.id) { itemsByID[item.id] = item }
+        for item in batch.upserts where !recentlyDeletedIDs.contains(item.id) {
+            itemsByID[item.id] = item
+            dirtyCatalogIDs.insert(item.id)
+            deletedCatalogIDs.remove(item.id)
+        }
         for rid in batch.deletedRemoteIDs {
-            itemsByID[MediaItem.makeID(accountID: accountID, remoteID: rid)] = nil
+            let id = MediaItem.makeID(accountID: accountID, remoteID: rid)
+            if itemsByID.removeValue(forKey: id) != nil {
+                deletedCatalogIDs.insert(id)
+                dirtyCatalogIDs.remove(id)
+            }
         }
         if !batch.deletedPathPrefixes.isEmpty {
             let prefixes = batch.deletedPathPrefixes
-            itemsByID = itemsByID.filter { _, item in
-                guard item.accountID == accountID else { return true }
-                return !prefixes.contains { item.remoteID == $0 || item.remoteID.hasPrefix($0 + "/") }
+            var kept: [String: MediaItem] = [:]
+            kept.reserveCapacity(itemsByID.count)
+            for (id, item) in itemsByID {
+                if item.accountID == accountID &&
+                    prefixes.contains(where: { item.remoteID == $0 || item.remoteID.hasPrefix($0 + "/") }) {
+                    deletedCatalogIDs.insert(id)
+                    dirtyCatalogIDs.remove(id)
+                } else {
+                    kept[id] = item
+                }
             }
+            itemsByID = kept
         }
         if case .syncing(let n)? = syncStates[accountID] {
             syncStates[accountID] = .syncing(n + batch.upserts.count)
@@ -935,9 +1007,17 @@ final class LibraryStore {
     private func finishSync(_ account: Account, outcome: SyncOutcome) {
         cursors[account.id] = outcome.cursor
         if let keep = outcome.authoritativeRemoteIDs {
-            itemsByID = itemsByID.filter { _, item in
-                item.accountID != account.id || keep.contains(item.remoteID)
+            var kept: [String: MediaItem] = [:]
+            kept.reserveCapacity(itemsByID.count)
+            for (id, item) in itemsByID {
+                if item.accountID == account.id && !keep.contains(item.remoteID) {
+                    deletedCatalogIDs.insert(id)
+                    dirtyCatalogIDs.remove(id)
+                } else {
+                    kept[id] = item
+                }
             }
+            itemsByID = kept
         }
         syncTasks[account.id] = nil
         syncStates[account.id] = .done(.now)
@@ -1036,9 +1116,80 @@ final class LibraryStore {
         guard !flat.isEmpty else { return }
         let current = cursorID.flatMap { flatIndex[$0] } ?? selectedID.flatMap { flatIndex[$0] }
         let target = min(max((current ?? (step > 0 ? -1 : flat.count)) + step, 0), flat.count - 1)
-        let item = flat[target]
+        applyCursorTarget(flat[target], extend: extend, anchorFallback: current)
+    }
+
+    func setSectionsForTesting(_ newSections: [MediaSection]) {
+        sections = newSections
+        flat = newSections.flatMap(\.items)
+    }
+
+    /// Section-aware vertical arrow navigation so Up/Down stays aligned to visual grid columns across section breaks.
+    func moveCursorVertically(direction: Int, columns: Int, extend: Bool) {
+        guard !flat.isEmpty, columns > 0 else { return }
+        let dir = direction >= 0 ? 1 : -1
+
+        guard let currentID = cursorID ?? selectedID else {
+            let target = dir > 0 ? flat[0] : flat[flat.count - 1]
+            applyCursorTarget(target, extend: extend, anchorFallback: nil)
+            return
+        }
+
+        var foundSection: Int?
+        var foundIndex: Int?
+        for (sIdx, sec) in sections.enumerated() {
+            if let idx = sec.items.firstIndex(where: { $0.id == currentID }) {
+                foundSection = sIdx
+                foundIndex = idx
+                break
+            }
+        }
+
+        guard let sIdx = foundSection, let iIdx = foundIndex else {
+            moveCursor(by: dir * columns, extend: extend)
+            return
+        }
+
+        let row = iIdx / columns
+        let col = iIdx % columns
+        let targetItem: MediaItem
+
+        if dir > 0 {
+            let nextRowStart = (row + 1) * columns
+            let currentItems = sections[sIdx].items
+            if nextRowStart < currentItems.count {
+                let targetIdx = min(nextRowStart + col, currentItems.count - 1)
+                targetItem = currentItems[targetIdx]
+            } else if sIdx + 1 < sections.count {
+                let nextItems = sections[sIdx + 1].items
+                let targetIdx = min(col, nextItems.count - 1)
+                targetItem = nextItems[targetIdx]
+            } else {
+                return
+            }
+        } else {
+            if row > 0 {
+                let prevRowStart = (row - 1) * columns
+                targetItem = sections[sIdx].items[prevRowStart + col]
+            } else if sIdx - 1 >= 0 {
+                let prevItems = sections[sIdx - 1].items
+                let lastRow = (prevItems.count - 1) / columns
+                let prevRowStart = lastRow * columns
+                let targetIdx = min(prevRowStart + col, prevItems.count - 1)
+                targetItem = prevItems[targetIdx]
+            } else {
+                return
+            }
+        }
+
+        applyCursorTarget(targetItem, extend: extend, anchorFallback: flatIndex[currentID])
+    }
+
+    private func applyCursorTarget(_ item: MediaItem, extend: Bool, anchorFallback: Int?) {
         cursorID = item.id
-        if extend, let anchor = selectedID.flatMap({ flatIndex[$0] }) ?? current {
+        if extend,
+           let target = flatIndex[item.id],
+           let anchor = selectedID.flatMap({ flatIndex[$0] }) ?? anchorFallback {
             selectedIDs = Set(flat[min(anchor, target)...max(anchor, target)].map(\.id))
             if selectedID == nil { selectedID = flat[anchor].id }
         } else {
@@ -1076,6 +1227,11 @@ final class LibraryStore {
     /// Arrow keys while peeking move to the neighbouring photo.
     func movePeek(by step: Int) {
         moveCursor(by: step, extend: false)
+        if let id = cursorID { withAnimation(.fluid) { peekItemID = id } }
+    }
+
+    func movePeekVertically(direction: Int, columns: Int) {
+        moveCursorVertically(direction: direction, columns: columns, extend: false)
         if let id = cursorID { withAnimation(.fluid) { peekItemID = id } }
     }
 
@@ -2094,6 +2250,8 @@ final class LibraryStore {
         for updated in updatedItems {
             guard !recentlyDeletedIDs.contains(updated.id), itemsByID[updated.id] != nil else { continue }
             itemsByID[updated.id] = updated
+            dirtyCatalogIDs.insert(updated.id)
+            deletedCatalogIDs.remove(updated.id)
             anyApplied = true
         }
         guard anyApplied else { return index.items }
@@ -2517,6 +2675,8 @@ final class LibraryStore {
                     batchRemoved.insert(clip.id)
                 }
                 recentlyDeletedIDs.formUnion(batchRemoved)
+                deletedCatalogIDs.formUnion(batchRemoved)
+                dirtyCatalogIDs.subtract(batchRemoved)
                 anyRemoved = true
                 removeDeletedFromUI(batchRemoved, nextSurviving: { cur in
                     nextSurviving(from: cur, excluding: recentlyDeletedIDs)

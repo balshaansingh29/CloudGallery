@@ -11,6 +11,11 @@ let package = Package(
             resources: [
                 .copy("Resources/SFaceEmbedder.mlmodelc")
             ]
+        ),
+        .testTarget(
+            name: "CloudGalleryTests",
+            dependencies: ["CloudGallery"],
+            path: "Tests/CloudGalleryTests"
         )
     ]
 )

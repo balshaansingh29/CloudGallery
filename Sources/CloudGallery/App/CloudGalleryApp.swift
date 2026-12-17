@@ -387,6 +387,20 @@ private struct DriveBackupAppCommands: Commands {
                 )
             )
             Toggle(
+                "Pause Remote Transfers on Low Data / Hotspot",
+                isOn: Binding(
+                    get: { backup.config.pauseOnLowDataOrHotspot },
+                    set: { backup.setPauseOnLowDataOrHotspot($0) }
+                )
+            )
+            Toggle(
+                "Verify SHA-256 Checksum After Copy",
+                isOn: Binding(
+                    get: { backup.config.verifyBackupChecksums },
+                    set: { backup.setVerifyBackupChecksums($0) }
+                )
+            )
+            Toggle(
                 "Remove Deleted Library Files from Drive",
                 isOn: Binding(
                     get: { backup.config.mirrorDeletions },

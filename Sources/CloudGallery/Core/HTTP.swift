@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 enum GalleryError: LocalizedError {
     case notConfigured(ProviderKind)
@@ -25,29 +26,23 @@ enum GalleryError: LocalizedError {
 }
 
 enum DateParsing {
-    private static let fractional: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-    private static let plain: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
-    private static let exif: DateFormatter = {
+    private static let isoFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let isoPlain = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+    private static let exifLock: OSAllocatedUnfairLock<DateFormatter> = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        return f
+        return OSAllocatedUnfairLock(initialState: f)
     }()
 
     static func iso(_ s: String) -> Date? {
-        fractional.date(from: s) ?? plain.date(from: s)
+        (try? isoFractional.parse(s)) ?? (try? isoPlain.parse(s))
     }
 
     static func exifDate(_ s: String) -> Date? {
-        exif.date(from: s)
+        exifLock.withLock { formatter in
+            formatter.date(from: s)
+        }
     }
 }
 

@@ -144,9 +144,9 @@ struct GalleryGridView: View {
         case .rightArrow:
             if peeking { store.movePeek(by: 1) } else { store.moveCursor(by: 1, extend: extend) }
         case .upArrow:
-            if peeking { store.movePeek(by: -columns) } else { store.moveCursor(by: -columns, extend: extend) }
+            if peeking { store.movePeekVertically(direction: -1, columns: columns) } else { store.moveCursorVertically(direction: -1, columns: columns, extend: extend) }
         case .downArrow:
-            if peeking { store.movePeek(by: columns) } else { store.moveCursor(by: columns, extend: extend) }
+            if peeking { store.movePeekVertically(direction: 1, columns: columns) } else { store.moveCursorVertically(direction: 1, columns: columns, extend: extend) }
         case .return:
             store.openCursor()
         case .escape:

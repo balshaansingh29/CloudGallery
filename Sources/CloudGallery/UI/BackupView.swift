@@ -20,6 +20,8 @@ struct BackupSettingsForm: View {
     @State private var accent = SystemAccent.shared
     @State private var showResetAlert = false
     @State private var showErrors = false
+    @State private var showVerifyDetails = false
+    @State private var showActivityLog = false
 
     private var drive: BackupDriveInfo? { backup.driveInfo }
     private var diff: BackupDiffSummary { backup.diff }
@@ -63,6 +65,9 @@ struct BackupSettingsForm: View {
             }
         } message: {
             Text("This clears the backup tracking index so Cloud Gallery re-checks all files from scratch. Existing files on the external drive are not deleted.")
+        }
+        .sheet(isPresented: $showActivityLog) {
+            BackupActivityLogSheet()
         }
     }
 
@@ -362,6 +367,20 @@ struct BackupSettingsForm: View {
                 )
             )
             Toggle(
+                "Pause remote transfers on Low Data Mode or Hotspot",
+                isOn: Binding(
+                    get: { backup.config.pauseOnLowDataOrHotspot },
+                    set: { backup.setPauseOnLowDataOrHotspot($0) }
+                )
+            )
+            Toggle(
+                "Verify SHA-256 checksum after copying to drive",
+                isOn: Binding(
+                    get: { backup.config.verifyBackupChecksums },
+                    set: { backup.setVerifyBackupChecksums($0) }
+                )
+            )
+            Toggle(
                 "Remove files from drive when deleted from library",
                 isOn: Binding(
                     get: { backup.config.mirrorDeletions },
@@ -453,14 +472,29 @@ struct BackupSettingsForm: View {
                         }
                     }
                     .padding(.vertical, 2)
-                } else if backup.offlineCacheState == .pausedWaitingForCharger {
-                    Label("Offline caching is paused until this Mac is charging.", systemImage: "bolt.slash")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                } else if case .pausedWaitingForNetwork(let reason) = backup.offlineCacheState {
+                    Label(
+                        reason == .waitingForNetwork
+                            ? "Pre-caching paused — waiting for internet connection."
+                            : "Pre-caching paused while on Low Data Mode or Hotspot.",
+                        systemImage: reason == .waitingForNetwork ? "wifi.slash" : "antenna.radiowaves.left.and.right.slash"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
                 } else if case .failed(let msg) = backup.offlineCacheState {
                     Label(msg, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
+                }
+
+                if backup.offlineCacheSkippedOversizedCount > 0 {
+                    let count = backup.offlineCacheSkippedOversizedCount
+                    Label(
+                        "\(count) pending \(count == 1 ? "file exceeds" : "files exceed") the cache limit and will wait until your drive connects.",
+                        systemImage: "info.circle"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
 
                 if backup.hasDestination && (!backup.isDriveConnected || backup.offlineCacheBytes > 0) {
@@ -505,11 +539,65 @@ struct BackupSettingsForm: View {
     @ViewBuilder
     private var maintenanceSection: some View {
         Section("Maintenance") {
+            HStack(spacing: 10) {
+                Button {
+                    Task { await backup.verifyDriveFiles() }
+                } label: {
+                    Label("Verify Drive Files", systemImage: "checkmark.shield")
+                }
+                .disabled(!backup.isDriveConnected || backup.state.isBusy || backup.isVerifyingDrive)
+
+                if backup.isVerifyingDrive {
+                    MinimalLoader(size: 13, lineWidth: 1.5)
+                    Text("Checking files & checksums…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button("View Activity Log…") {
+                    showActivityLog = true
+                }
+            }
+
+            if let verify = backup.lastVerificationSummary, !backup.isVerifyingDrive {
+                let hasIssues = verify.missingFiles > 0 || verify.mismatchedFiles > 0
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: hasIssues ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(hasIssues ? .orange : .green)
+                        Text(verificationSummaryText(verify))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if !verify.details.isEmpty {
+                            Button(showVerifyDetails ? "Hide Details" : "Details") {
+                                showVerifyDetails.toggle()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+                    }
+                    if showVerifyDetails && !verify.details.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(verify.details, id: \.self) { detail in
+                                Text(detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+            }
+
             HStack {
                 Button("Reset Backup History…") {
                     showResetAlert = true
                 }
-                .disabled(backup.state.isBusy)
+                .disabled(backup.state.isBusy || backup.isVerifyingDrive)
 
                 Spacer()
 
@@ -547,6 +635,8 @@ struct BackupSettingsForm: View {
             case .user: suffix = "Paused"
             case .driveDisconnected: suffix = "Drive disconnected"
             case .waitingForCharger: suffix = "Waiting for charger"
+            case .waitingForNetwork: suffix = "Waiting for internet"
+            case .waitingForUnmeteredNetwork: suffix = "Low Data Mode / Hotspot"
             }
             if let name = prog.currentItemName {
                 return "\(suffix) — \(name)"
@@ -554,6 +644,14 @@ struct BackupSettingsForm: View {
             return suffix
         }
         return prog.currentItemName ?? "Preparing…"
+    }
+
+    private func verificationSummaryText(_ verify: BackupVerificationSummary) -> String {
+        let issues = verify.missingFiles + verify.mismatchedFiles
+        if issues == 0 {
+            return "Verified \(verify.checkedFiles) files (\(verify.verifiedHashes) checksums matched, \(verify.unhashedBackfilled) newly hashed)."
+        }
+        return "Checked \(verify.checkedFiles) files: \(verify.missingFiles) missing/resized, \(verify.mismatchedFiles) checksum mismatches."
     }
 
     private func progressRightCaption(_ prog: BackupRunProgress) -> String {
@@ -603,6 +701,8 @@ func driveBackupMenuStatusSummary(_ backup: BackupManager) -> String {
         case .user: return "\(name) — Paused"
         case .driveDisconnected: return "\(name) — Disconnected (paused)"
         case .waitingForCharger: return "\(name) — Waiting for charger"
+        case .waitingForNetwork: return "\(name) — Waiting for internet"
+        case .waitingForUnmeteredNetwork: return "\(name) — Paused (Low Data / Hotspot)"
         }
     case .failed(let msg):
         return "\(name) — \(msg)"
@@ -610,6 +710,11 @@ func driveBackupMenuStatusSummary(_ backup: BackupManager) -> String {
         if !backup.isDriveConnected {
             if backup.offlineCacheState == .caching {
                 return "\(name) — Disconnected (pre-caching…)"
+            }
+            if case .pausedWaitingForNetwork(let reason) = backup.offlineCacheState {
+                return reason == .waitingForNetwork
+                    ? "\(name) — Disconnected (cache waiting for internet)"
+                    : "\(name) — Disconnected (cache paused on hotspot)"
             }
             if backup.offlineCacheBytes > 0 {
                 let cachedStr = ByteCountFormatter.string(fromByteCount: backup.offlineCacheBytes, countStyle: .file)
@@ -621,5 +726,78 @@ func driveBackupMenuStatusSummary(_ backup: BackupManager) -> String {
         return pending == 0
             ? "\(name) — Up to date"
             : "\(name) — \(pending) \(pending == 1 ? "change" : "changes") ready"
+    }
+}
+
+private struct BackupActivityLogSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var logText = ""
+    @State private var isLoading = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Backup Activity Log")
+                    .font(.headline)
+                Spacer()
+                Button("Refresh") {
+                    loadLog()
+                }
+                .controlSize(.small)
+                Button("Clear", role: .destructive) {
+                    Task {
+                        await BackupActivityLog.shared.clear()
+                        logText = ""
+                    }
+                }
+                .controlSize(.small)
+                .disabled(logText.isEmpty)
+                Button("Done") {
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .controlSize(.small)
+            }
+
+            if isLoading {
+                HStack(spacing: 8) {
+                    MinimalLoader(size: 14, lineWidth: 1.5)
+                    Text("Loading log…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if logText.isEmpty {
+                Text("No backup activity recorded yet.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    Text(logText)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(10)
+                }
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(18)
+        .frame(width: 620, height: 420)
+        .task {
+            loadLog()
+        }
+    }
+
+    private func loadLog() {
+        isLoading = true
+        Task {
+            let text = await BackupActivityLog.shared.readRecent(maxLines: 300)
+            await MainActor.run {
+                logText = text
+                isLoading = false
+            }
+        }
     }
 }
