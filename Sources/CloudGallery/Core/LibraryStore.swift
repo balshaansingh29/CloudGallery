@@ -54,6 +54,7 @@ enum SyncState: Equatable {
 enum OnlineVideoScanPauseReason: Equatable, Sendable {
     case videoPlayback
     case waitingForCharger
+    case pausedAll
 }
 
 struct OnlineVideoScanProgress: Equatable, Sendable {
@@ -452,6 +453,10 @@ final class LibraryStore {
     private(set) var faceOptimizationProgress: Double = 0
     private(set) var faceOptimizationStage: String?
     private(set) var lastFaceOptimizationSummary: FaceDataOptimizationSummary?
+    private(set) var allProcessesPaused = false
+    @ObservationIgnored private var resumeDuplicateScanAfterPause = false
+    @ObservationIgnored private var resumeBackupAfterPause = false
+    @ObservationIgnored private var resumeOfflineCacheAfterPause = false
     @ObservationIgnored private var peopleMembers: [String: Set<String>] = [:]
     @ObservationIgnored private var placeMembers: [String: Set<String>] = [:]
     @ObservationIgnored private var insightsTask: Task<Void, Never>?
@@ -574,6 +579,9 @@ final class LibraryStore {
                 case .waitingForCharger:
                     detail = "Online video face scan paused until Mac is charging (\(video.completed)/\(video.total))"
                     symbol = "bolt.slash"
+                case .pausedAll:
+                    detail = "Online video face scan paused (\(video.completed)/\(video.total))"
+                    symbol = "pause.circle"
                 case .videoPlayback, nil:
                     detail = "Online video face scan paused while playing video (\(video.completed)/\(video.total))"
                     symbol = "video"
@@ -710,9 +718,115 @@ final class LibraryStore {
 
     // MARK: Auto refresh
 
+    var hasActiveProcesses: Bool {
+        isSyncing
+            || insightsTask != nil
+            || faceScanProgress != nil
+            || placesScanProgress != nil
+            || (onlineVideoScanProgress != nil && !(onlineVideoScanProgress?.isFinished ?? true))
+            || isScanningDuplicates
+            || backup.state.isBusy
+            || backup.offlineCacheState == .caching
+    }
+
+    func togglePauseAllProcesses() {
+        if allProcessesPaused {
+            resumeAllProcesses()
+        } else {
+            pauseAllProcesses()
+        }
+    }
+
+    func pauseAllProcesses() {
+        guard !allProcessesPaused else { return }
+        allProcessesPaused = true
+        backup.globalPauseActive = true
+
+        // 1. Cancel all active sync tasks and mark syncing states idle.
+        for (_, task) in syncTasks { task.cancel() }
+        syncTasks.removeAll()
+        for (id, state) in syncStates {
+            if case .syncing = state {
+                syncStates[id] = .idle
+            }
+        }
+
+        // 2. Pause insights (face scan, places scan, online video scan).
+        insightsGeneration += 1
+        insightsTask?.cancel()
+        insightsTask = nil
+        isExtractingOnlineVideoFrame = false
+        insightsStatus = nil
+        faceScanProgress = nil
+        placesScanProgress = nil
+        if var video = onlineVideoScanProgress, !video.isFinished {
+            video.isPaused = true
+            video.pauseReason = .pausedAll
+            onlineVideoScanProgress = video
+        }
+
+        // 3. Cancel active duplicate scan and remember to resume it.
+        if isScanningDuplicates {
+            resumeDuplicateScanAfterPause = true
+            duplicateGeneration += 1
+            duplicateScanTask?.cancel()
+            duplicateScanTask = nil
+            isScanningDuplicates = false
+            duplicateProgress = nil
+        } else {
+            resumeDuplicateScanAfterPause = false
+        }
+
+        // 4. Pause drive backup if actively scanning or copying.
+        if backup.state.isBusy {
+            resumeBackupAfterPause = true
+            backup.pauseBackup(reason: .user)
+        } else {
+            resumeBackupAfterPause = false
+        }
+
+        // 5. Pause offline pre-cache if actively downloading.
+        if backup.offlineCacheState == .caching {
+            resumeOfflineCacheAfterPause = true
+            backup.pauseOfflineCaching()
+        } else {
+            resumeOfflineCacheAfterPause = false
+        }
+    }
+
+    func resumeAllProcesses() {
+        guard allProcessesPaused else { return }
+        allProcessesPaused = false
+        backup.globalPauseActive = false
+
+        let shouldResumeDuplicates = resumeDuplicateScanAfterPause
+        let shouldResumeBackup = resumeBackupAfterPause
+        let shouldResumeOfflineCache = resumeOfflineCacheAfterPause
+        resumeDuplicateScanAfterPause = false
+        resumeBackupAfterPause = false
+        resumeOfflineCacheAfterPause = false
+
+        if !accounts.isEmpty {
+            syncCloudSources()
+        }
+        restartInsights()
+
+        if shouldResumeDuplicates {
+            scanDuplicates()
+        }
+        if shouldResumeBackup && backup.isDriveConnected {
+            backup.startOrResumeBackup()
+        } else if shouldResumeOfflineCache && !backup.isDriveConnected && backup.config.offlineCacheLimitMB > 0 {
+            backup.startOfflineCaching(userInitiated: false)
+        } else if backup.hasDestination {
+            backup.scanForChanges(force: false, autoStartAfterScan: true)
+        }
+    }
+
     /// Picks up new photos (e.g. phone camera uploads) without the user pressing Sync.
     /// Cheap enough to repeat: EXIF results are cached and online-only placeholders aren't read.
     func syncCloudSources() {
+        guard !allProcessesPaused else { return }
         lastCloudSync = .now
         let net = NetworkMonitor.shared
         let avoidMetered = backup.config.pauseOnLowDataOrHotspot && net.isMeteredOrConstrained
@@ -725,6 +839,7 @@ final class LibraryStore {
     }
 
     func syncIfStale() {
+        guard !allProcessesPaused else { return }
         if Date.now.timeIntervalSince(lastCloudSync) > 120 { syncCloudSources() }
     }
 
@@ -742,6 +857,7 @@ final class LibraryStore {
                 try? await Task.sleep(nanoseconds: UInt64(max(minutes, 1)) * 60_000_000_000)
                 guard let self else { return }
                 guard minutes > 0 else { continue }                           // 0 = Never
+                guard !self.allProcessesPaused else { continue }
                 guard !self.isSyncing else { continue }
                 if NSApp.isActive || self.shouldAllowBackgroundAutoSync {
                     self.syncCloudSources()
@@ -2022,7 +2138,7 @@ final class LibraryStore {
     }
 
     private func scheduleInsights() {
-        guard insightsTask == nil, isLoaded else { return }
+        guard insightsTask == nil, isLoaded, !allProcessesPaused else { return }
         insightsGeneration += 1
         let gen = insightsGeneration
         insightsTask = Task { [weak self] in
@@ -2040,6 +2156,7 @@ final class LibraryStore {
     }
 
     private func currentOnlineVideoPauseReason() -> OnlineVideoScanPauseReason? {
+        if allProcessesPaused { return .pausedAll }
         let videoActive = viewerItem?.kind == .video
             || peekItemID.flatMap { itemsByID[$0] }?.kind == .video
             || editingItemID.flatMap { itemsByID[$0] }?.kind == .video
@@ -2076,7 +2193,7 @@ final class LibraryStore {
         if !scanFacesEnabled || !scanOnlineVideosSlowly {
             onlineVideoScanProgress = nil
         }
-        guard isLoaded else { return }
+        guard isLoaded, !allProcessesPaused else { return }
         insightsGeneration += 1
         let gen = insightsGeneration
         insightsTask = Task { [weak self] in
@@ -2100,10 +2217,11 @@ final class LibraryStore {
             return
         }
         let accountsMap = accountsByID
+        let localCopies = await backup.localCopySnapshot()
         let onlineVideos = index.items.filter { item in
             guard item.kind == .video else { return false }
             let account = accountsMap[item.accountID]
-            return VideoFrameService.localDownloadedURL(for: item, account: account) == nil
+            return VideoFrameService.localDownloadedURL(for: item, account: account, localCopies: localCopies) == nil
         }
         guard !onlineVideos.isEmpty else {
             onlineVideoScanProgress = nil
@@ -2111,7 +2229,10 @@ final class LibraryStore {
         }
         let counts = await InsightsEngine.shared.scanCounts(
             items: onlineVideos,
-            acceptedScanTags: { ["vo2|\($0.versionTag ?? "")"] }
+            acceptedScanTags: {
+                let base = $0.versionTag ?? ""
+                return ["vo2|\(base)", "v2|\(base)"]
+            }
         )
         let isFinished = counts.done >= counts.total && insightsTask == nil
         let reason = isFinished ? nil : currentOnlineVideoPauseReason()
@@ -2322,6 +2443,7 @@ final class LibraryStore {
         }
 
         await applyPlaces()                                   // show what is already known right away
+        let localCopies = await backup.localCopySnapshot()
         let scanFacesEnabled = UserDefaults.standard.object(forKey: "scanFaces") as? Bool ?? true
         let scanOnlineVideosSlowly = UserDefaults.standard.object(forKey: "scanOnlineVideosSlowly") as? Bool ?? false
 
@@ -2329,14 +2451,17 @@ final class LibraryStore {
             ? items.filter { item in
                 guard item.kind == .video else { return false }
                 let account = accountsByID[item.accountID]
-                return VideoFrameService.localDownloadedURL(for: item, account: account) == nil
+                return VideoFrameService.localDownloadedURL(for: item, account: account, localCopies: localCopies) == nil
             }
             : []
         let initialOnlineDone: Int
         if scanFacesEnabled && scanOnlineVideosSlowly && !onlineVideos.isEmpty {
             initialOnlineDone = await InsightsEngine.shared.scanCounts(
                 items: onlineVideos,
-                acceptedScanTags: { ["vo2|\($0.versionTag ?? "")"] }
+                acceptedScanTags: {
+                    let base = $0.versionTag ?? ""
+                    return ["vo2|\(base)", "v2|\(base)"]
+                }
             ).done
             let isFinished = initialOnlineDone >= onlineVideos.count
             let initialReason = isFinished ? nil : currentOnlineVideoPauseReason()
@@ -2391,17 +2516,17 @@ final class LibraryStore {
                         let base = item.versionTag ?? ""
                         guard item.kind == .video else { return [base] }
                         let account = accountsByID[item.accountID]
-                        if VideoFrameService.localDownloadedURL(for: item, account: account) != nil {
+                        if VideoFrameService.localDownloadedURL(for: item, account: account, localCopies: localCopies) != nil {
                             return ["v2|\(base)"]
                         }
-                        return ["vt2|\(base)", "vo2|\(base)"]
+                        return ["vt2|\(base)", "vo2|\(base)", "v2|\(base)"]
                     },
                     frames: { item in
                         let account = accountsByID[item.accountID]
                         let base = item.versionTag ?? ""
                         switch item.kind {
                         case .photo:
-                            if let url = VideoFrameService.localDownloadedURL(for: item, account: account),
+                            if let url = VideoFrameService.localDownloadedURL(for: item, account: account, localCopies: localCopies),
                                let hi = ImageDecoding.downsampledCG(url: url, maxPixel: 960) {
                                 return .loaded(frames: [ScannedMediaFrame(image: hi, frameTime: nil)], scanTag: base)
                             }
@@ -2412,7 +2537,7 @@ final class LibraryStore {
                             return .unavailable
 
                         case .video:
-                            if let url = VideoFrameService.localDownloadedURL(for: item, account: account) {
+                            if let url = VideoFrameService.localDownloadedURL(for: item, account: account, localCopies: localCopies) {
                                 let scanTag = "v2|\(base)"
                                 let extracted = await VideoFrameService.extractScanFrames(url: url, maxPixel: 960)
                                 if !extracted.isEmpty {
@@ -2483,7 +2608,7 @@ final class LibraryStore {
                         },
                         acceptedScanTags: { item in
                             let base = item.versionTag ?? ""
-                            return ["vo2|\(base)"]
+                            return ["vo2|\(base)", "v2|\(base)"]
                         },
                         frames: { item in
                             let account = accountsByID[item.accountID]
@@ -2495,7 +2620,8 @@ final class LibraryStore {
                                 account: account,
                                 maxFrames: 4,
                                 maxPixel: 960,
-                                timeoutSeconds: 22
+                                timeoutSeconds: 22,
+                                localCopies: localCopies
                             )
                             await setExtractingOnlineVideo(false)
                             if let extracted, !extracted.isEmpty {
@@ -2528,7 +2654,10 @@ final class LibraryStore {
                 if !Task.isCancelled {
                     let finalCounts = await InsightsEngine.shared.scanCounts(
                         items: onlineVideos,
-                        acceptedScanTags: { ["vo2|\($0.versionTag ?? "")"] }
+                        acceptedScanTags: {
+                            let base = $0.versionTag ?? ""
+                            return ["vo2|\(base)", "v2|\(base)"]
+                        }
                     )
                     onlineVideoScanProgress = OnlineVideoScanProgress(
                         completed: finalCounts.done,
@@ -2564,13 +2693,17 @@ final class LibraryStore {
         }
 
         duplicateScanTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let localCopies = await self.backup.localCopySnapshot()
+            guard !Task.isCancelled, self.duplicateGeneration == gen else { return }
             let groups = await DuplicateEngine.shared.find(
                 items: items,
                 accounts: accts,
                 options: options,
+                localCopies: localCopies,
                 progress: onProgress
             )
-            guard !Task.isCancelled, let self, self.duplicateGeneration == gen else { return }
+            guard !Task.isCancelled, self.duplicateGeneration == gen else { return }
             self.duplicateGroups = groups.filter { !dismissed.contains($0.id) }
             self.isScanningDuplicates = false
             self.duplicateProgress = nil

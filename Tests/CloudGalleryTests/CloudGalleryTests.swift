@@ -297,4 +297,181 @@ final class CloudGalleryTests: XCTestCase {
         store.moveCursorVertically(direction: -1, columns: 3, extend: false)
         XCTAssertEqual(store.cursorID, s1[4].id)
     }
+
+    // MARK: - Local Copy Resolution & Pause All
+
+    func testLocalDownloadedURLPrecedenceAndVersionChecks() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let localDir = dir.appendingPathComponent("local", isDirectory: true)
+        let cacheDir = dir.appendingPathComponent("cache", isDirectory: true)
+        let driveDir = dir.appendingPathComponent("drive", isDirectory: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: driveDir, withIntermediateDirectories: true)
+
+        let localFile = localDir.appendingPathComponent("IMG_1.HEIC")
+        let cacheFile = cacheDir.appendingPathComponent("cached.cgcache")
+        let driveFile = driveDir.appendingPathComponent("OneDrive/IMG_1.HEIC")
+        try FileManager.default.createDirectory(at: driveFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x01, count: 128).write(to: localFile)
+        try Data(repeating: 0x02, count: 128).write(to: cacheFile)
+        try Data(repeating: 0x03, count: 128).write(to: driveFile)
+
+        let item = makeItem(id: "IMG_1.HEIC", accountID: "acct1", name: "IMG_1.HEIC", size: 128, versionTag: "v1")
+        let localAccount = Account(id: "acct1", kind: .local, displayName: "Local", detail: nil, rootPath: localDir.path, addedAt: .now)
+        let cloudAccount = Account(id: "acct1", kind: .oneDrive, displayName: "OneDrive", detail: nil, rootPath: nil, addedAt: .now)
+
+        let offlineEntry = LocalCopySnapshot.OfflineEntry(
+            url: cacheFile,
+            size: 128,
+            versionTag: "v1",
+            dateTimestamp: item.date.timeIntervalSince1970
+        )
+        let driveRecord = BackupRecord(
+            itemID: item.id,
+            accountID: item.accountID,
+            relativePath: "OneDrive/IMG_1.HEIC",
+            sourceName: item.name,
+            sourceFolder: item.folder,
+            size: 128,
+            versionTag: "v1",
+            dateTimestamp: item.date.timeIntervalSince1970,
+            backedUpAt: .now
+        )
+
+        // 1. Materialized local file wins over offline cache and backup drive.
+        let bothSnapshot = LocalCopySnapshot(
+            offlineEntries: [item.id: offlineEntry],
+            backupRootURL: driveDir,
+            backupRecords: [item.id: driveRecord]
+        )
+        XCTAssertEqual(
+            VideoFrameService.localDownloadedURL(for: item, account: localAccount, localCopies: bothSnapshot)?.standardizedFileURL,
+            localFile.standardizedFileURL
+        )
+
+        // 2. Cloud item prefers offline cache when available.
+        XCTAssertEqual(
+            VideoFrameService.localDownloadedURL(for: item, account: cloudAccount, localCopies: bothSnapshot)?.standardizedFileURL,
+            cacheFile.standardizedFileURL
+        )
+
+        // 3. Falls back to connected backup drive when not in offline cache.
+        let driveOnlySnapshot = LocalCopySnapshot(
+            offlineEntries: [:],
+            backupRootURL: driveDir,
+            backupRecords: [item.id: driveRecord]
+        )
+        XCTAssertEqual(
+            VideoFrameService.localDownloadedURL(for: item, account: cloudAccount, localCopies: driveOnlySnapshot)?.standardizedFileURL,
+            driveFile.standardizedFileURL
+        )
+
+        // 4. Stale versionTag does not resolve.
+        let updatedItem = makeItem(id: "IMG_1.HEIC", accountID: "acct1", name: "IMG_1.HEIC", size: 128, versionTag: "v2")
+        XCTAssertNil(
+            VideoFrameService.localDownloadedURL(for: updatedItem, account: cloudAccount, localCopies: bothSnapshot)
+        )
+    }
+
+    @MainActor
+    func testPauseAllProcessesToggle() {
+        let store = LibraryStore()
+        let prevGlobalPause = store.backup.globalPauseActive
+        defer { store.backup.globalPauseActive = prevGlobalPause }
+
+        XCTAssertFalse(store.allProcessesPaused)
+        store.pauseAllProcesses()
+        XCTAssertTrue(store.allProcessesPaused)
+        XCTAssertTrue(store.backup.globalPauseActive)
+
+        store.resumeAllProcesses()
+        XCTAssertFalse(store.allProcessesPaused)
+        XCTAssertFalse(store.backup.globalPauseActive)
+    }
+
+    func testManifestSyncsToLocalSQLiteSoBackedUpFilesAreNotCachedOffline() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let selectedDir = dir.appendingPathComponent("Drive", isDirectory: true)
+        let backupRoot = selectedDir.appendingPathComponent(BackupPaths.defaultFolderName, isDirectory: true)
+        try FileManager.default.createDirectory(at: backupRoot, withIntermediateDirectories: true)
+
+        let sqliteURL = dir.appendingPathComponent("local_manifest.sqlite")
+        let legacyURL = dir.appendingPathComponent("local_manifest.json")
+        let driveManifestURL = backupRoot.appendingPathComponent(BackupPaths.manifestFileName)
+        let destID = BackupPaths.destinationID(for: backupRoot.path)
+
+        let t1 = Date(timeIntervalSince1970: 1_700_000_000)
+        let t2 = Date(timeIntervalSince1970: 1_700_001_000)
+
+        let item1 = makeItem(id: "1", name: "A.heic", size: 500, folder: "Trips", versionTag: "v1")
+        let item2 = makeItem(id: "2", name: "B.heic", size: 600, folder: "Trips", versionTag: "v1")
+        let rec1 = BackupRecord(
+            itemID: item1.id, accountID: item1.accountID, relativePath: "OneDrive/Trips/A.heic",
+            sourceName: item1.name, sourceFolder: item1.folder, size: item1.size,
+            versionTag: item1.versionTag, dateTimestamp: item1.date.timeIntervalSince1970, backedUpAt: t1
+        )
+        let rec2 = BackupRecord(
+            itemID: item2.id, accountID: item2.accountID, relativePath: "OneDrive/Trips/B.heic",
+            sourceName: item2.name, sourceFolder: item2.folder, size: item2.size,
+            versionTag: item2.versionTag, dateTimestamp: item2.date.timeIntervalSince1970, backedUpAt: t2
+        )
+
+        // 1. Seed a stale/partial local SQLite manifest with only item1, while the drive has item1 + item2.
+        let partialLocal = BackupManifest(destinationID: destID, lastScanDate: t1, lastBackupDate: t1, records: [item1.id: rec1])
+        try BackupManifestSQLite.writeIncremental(partialLocal, fullRewrite: true, sqliteURL: sqliteURL)
+
+        let fullDrive = BackupManifest(destinationID: destID, lastScanDate: t2, lastBackupDate: t2, records: [item1.id: rec1, item2.id: rec2])
+        try JSONEncoder().encode(fullDrive).write(to: driveManifestURL)
+
+        // Loading while connected must persist the full drive manifest back to local SQLite.
+        let connectedLoaded = BackupManifestStore.load(
+            backupRootPath: backupRoot.path,
+            isConnected: true,
+            sqliteURL: sqliteURL,
+            legacyLocalURL: legacyURL
+        )
+        XCTAssertEqual(connectedLoaded.records.count, 2)
+
+        // After disconnecting, both backed-up records must still be present in local SQLite.
+        let disconnectedLoaded = BackupManifestStore.load(
+            backupRootPath: backupRoot.path,
+            isConnected: false,
+            sqliteURL: sqliteURL,
+            legacyLocalURL: legacyURL
+        )
+        XCTAssertEqual(Set(disconnectedLoaded.records.keys), [item1.id, item2.id])
+
+        // 2. Also verify a stale/empty SQLite manifest heals from a newer legacy JSON manifest when disconnected.
+        let sqlite2 = dir.appendingPathComponent("local_manifest2.sqlite")
+        let legacy2 = dir.appendingPathComponent("local_manifest2.json")
+        let emptyLocal = BackupManifest(destinationID: destID, lastScanDate: nil, lastBackupDate: nil, records: [:])
+        try BackupManifestSQLite.writeIncremental(emptyLocal, fullRewrite: true, sqliteURL: sqlite2)
+        try JSONEncoder().encode(fullDrive).write(to: legacy2)
+
+        let healedOffline = BackupManifestStore.load(
+            backupRootPath: backupRoot.path,
+            isConnected: false,
+            sqliteURL: sqlite2,
+            legacyLocalURL: legacy2
+        )
+        XCTAssertEqual(Set(healedOffline.records.keys), [item1.id, item2.id])
+
+        // 3. Verify a newer SQLite manifest (with fewer items, e.g. mirrored deletion) does NOT resurrect legacy entries.
+        let t3 = Date(timeIntervalSince1970: 1_700_002_000)
+        let newerLocal = BackupManifest(destinationID: destID, lastScanDate: t3, lastBackupDate: t3, records: [item1.id: rec1])
+        try BackupManifestSQLite.writeIncremental(newerLocal, fullRewrite: true, sqliteURL: sqlite2)
+
+        let keptNewer = BackupManifestStore.load(
+            backupRootPath: backupRoot.path,
+            isConnected: false,
+            sqliteURL: sqlite2,
+            legacyLocalURL: legacy2
+        )
+        XCTAssertEqual(Set(keptNewer.records.keys), [item1.id])
+    }
 }

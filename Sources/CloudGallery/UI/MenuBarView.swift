@@ -8,6 +8,9 @@ struct MenuBarStatusLabel: View {
     @State private var updater = AppUpdater.shared
 
     private var iconSymbol: String {
+        if store.allProcessesPaused {
+            return "pause.circle"
+        }
         if backup.state == .backingUp {
             return "externaldrive.badge.timemachine"
         }
@@ -44,6 +47,9 @@ struct MenuBarStatusLabel: View {
         if let video = store.onlineVideoScanProgress, !video.isFinished {
             if video.isPaused && video.pauseReason == .waitingForCharger {
                 return "bolt.slash"
+            }
+            if video.isPaused && video.pauseReason == .pausedAll {
+                return "pause.circle"
             }
             return "video"
         }
@@ -143,6 +149,10 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
+            if store.allProcessesPaused {
+                pausedAllBanner
+            }
+
             cloudSourcesCard
 
             driveBackupCard
@@ -154,7 +164,7 @@ struct MenuBarPopoverView: View {
             footerSection
         }
         .padding(12)
-        .frame(width: 356)
+        .frame(width: 376)
         .onAppear {
             refreshTask?.cancel()
             refreshTask = Task {
@@ -187,14 +197,59 @@ struct MenuBarPopoverView: View {
 
             Spacer()
 
+            HStack(spacing: 6) {
+                pauseAllButton
+
+                Button {
+                    openMainWindow()
+                } label: {
+                    Label("Open", systemImage: "macwindow")
+                        .labelStyle(.titleAndIcon)
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var pauseAllButton: some View {
+        if store.allProcessesPaused {
             Button {
-                openMainWindow()
+                store.resumeAllProcesses()
             } label: {
-                Label("Open", systemImage: "macwindow")
+                Label("Resume All", systemImage: "play.fill")
                     .labelStyle(.titleAndIcon)
             }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
             .controlSize(.small)
+            .help("Resume syncing, scanning, backup, and caching")
+        } else {
+            Button {
+                store.pauseAllProcesses()
+            } label: {
+                Label("Pause All", systemImage: "pause.fill")
+                    .labelStyle(.titleAndIcon)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Pause all syncing, scanning, backup, and caching processes")
         }
+    }
+
+    private var pausedAllBanner: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "pause.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+            Text("All background processes are paused.")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.orange)
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     // MARK: Cloud Sources
@@ -208,7 +263,11 @@ struct MenuBarPopoverView: View {
 
                 Spacer()
 
-                if store.isSyncing {
+                if store.allProcessesPaused {
+                    Label("Paused", systemImage: "pause.circle.fill")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                } else if store.isSyncing {
                     HStack(spacing: 5) {
                         MenuBarSpinner(size: 11)
                         Text("Syncing…")
@@ -528,10 +587,12 @@ struct MenuBarPopoverView: View {
 
             if otherProcesses.isEmpty {
                 HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
+                    Image(systemName: store.allProcessesPaused ? "pause.circle.fill" : "checkmark.circle.fill")
                         .font(.caption)
-                        .foregroundStyle(.green)
-                    Text("All scans idle • \(store.people.count) people • \(store.placeGroups.count) places")
+                        .foregroundStyle(store.allProcessesPaused ? .orange : .green)
+                    Text(store.allProcessesPaused
+                         ? "Paused • \(store.people.count) people • \(store.placeGroups.count) places"
+                         : "All scans idle • \(store.people.count) people • \(store.placeGroups.count) places")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()

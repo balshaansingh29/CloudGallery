@@ -454,15 +454,42 @@ enum BackupManifestStore {
 
     private static let decoder = JSONDecoder()
 
-    static func load(backupRootPath: String, isConnected: Bool) -> BackupManifest {
+    static func load(
+        backupRootPath: String,
+        isConnected: Bool,
+        sqliteURL overrideSQLiteURL: URL? = nil,
+        legacyLocalURL overrideLegacyURL: URL? = nil
+    ) -> BackupManifest {
         let destID = BackupPaths.destinationID(for: backupRootPath)
-        let sqliteURL = BackupPaths.localManifestSQLiteURL(destinationID: destID)
-        let legacyLocalURL = BackupPaths.localManifestURL(destinationID: destID)
+        let sqliteURL = overrideSQLiteURL ?? BackupPaths.localManifestSQLiteURL(destinationID: destID)
+        let legacyLocalURL = overrideLegacyURL ?? BackupPaths.localManifestURL(destinationID: destID)
 
         var localManifest = BackupManifestSQLite.read(sqliteURL: sqliteURL)
-        if localManifest == nil, let legacy = readManifest(at: legacyLocalURL) {
-            try? BackupManifestSQLite.writeIncremental(legacy, fullRewrite: true, sqliteURL: sqliteURL)
-            localManifest = legacy
+        if let legacy = readManifest(at: legacyLocalURL) {
+            if let local = localManifest {
+                let lTime = local.lastBackupDate ?? .distantPast
+                let legacyTime = legacy.lastBackupDate ?? .distantPast
+                if legacyTime > lTime || (legacyTime == lTime && legacy.records.count > local.records.count) {
+                    var merged = legacy
+                    for (k, v) in local.records {
+                        if let existing = merged.records[k] {
+                            if v.backedUpAt > existing.backedUpAt {
+                                merged.records[k] = v
+                            }
+                        } else {
+                            merged.records[k] = v
+                        }
+                    }
+                    if let localDate = local.lastBackupDate, localDate > (merged.lastBackupDate ?? .distantPast) {
+                        merged.lastBackupDate = localDate
+                    }
+                    localManifest = merged
+                    try? BackupManifestSQLite.writeIncremental(merged, fullRewrite: true, sqliteURL: sqliteURL)
+                }
+            } else {
+                try? BackupManifestSQLite.writeIncremental(legacy, fullRewrite: true, sqliteURL: sqliteURL)
+                localManifest = legacy
+            }
         }
 
         guard isConnected else {
@@ -504,8 +531,15 @@ enum BackupManifestStore {
             resolved = BackupManifest(destinationID: destID)
         }
 
-        if driveManifest != nil && localManifest == nil {
-            try? BackupManifestSQLite.writeIncremental(resolved, fullRewrite: true, sqliteURL: sqliteURL)
+        // Always keep the local SQLite manifest in sync with the resolved drive manifest so
+        // disconnecting later never treats already-backed-up items as unbacked up or caches them offline.
+        if driveManifest != nil {
+            let needsLocalSync = localManifest == nil
+                || localManifest?.lastBackupDate != resolved.lastBackupDate
+                || localManifest?.records != resolved.records
+            if needsLocalSync {
+                try? BackupManifestSQLite.writeIncremental(resolved, fullRewrite: true, sqliteURL: sqliteURL)
+            }
         }
         return resolved
     }
@@ -554,6 +588,93 @@ enum BackupManifestStore {
     private static func readManifest(at url: URL) -> BackupManifest? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? decoder.decode(BackupManifest.self, from: data)
+    }
+}
+
+struct LocalCopySnapshot: Sendable {
+    struct OfflineEntry: Sendable, Equatable {
+        let url: URL
+        let size: Int64
+        let versionTag: String?
+        let dateTimestamp: TimeInterval
+    }
+
+    var offlineEntries: [String: OfflineEntry]
+    var backupRootURL: URL?
+    var backupRecords: [String: BackupRecord]
+
+    static let empty = LocalCopySnapshot(offlineEntries: [:], backupRootURL: nil, backupRecords: [:])
+
+    /// Resolves an already-downloaded full-resolution copy of `item` from offline pre-cache
+    /// or a connected external backup drive without initiating any network download.
+    func downloadedURL(for item: MediaItem) -> URL? {
+        if let entry = offlineEntries[item.id],
+           BackupPlanner.isVersionMatch(
+               item: item,
+               versionTag: entry.versionTag,
+               dateTimestamp: entry.dateTimestamp,
+               size: entry.size
+           ),
+           BackupPlanner.verifyFileOnDisk(url: entry.url, expectedSize: entry.size) {
+            return entry.url
+        }
+        if let backupRootURL,
+           let record = backupRecords[item.id],
+           BackupPlanner.isContentEqual(item: item, record: record) {
+            let url = backupRootURL.appendingPathComponent(record.relativePath)
+            if BackupPlanner.verifyFileOnDisk(url: url, expectedSize: record.size) {
+                return url
+            }
+        }
+        return nil
+    }
+}
+
+final class LocalCopyIndex: @unchecked Sendable {
+    static let shared = LocalCopyIndex()
+
+    private let lock = NSLock()
+    private var snapshot = LocalCopySnapshot.empty
+
+    func current() -> LocalCopySnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshot
+    }
+
+    func update(_ newSnapshot: LocalCopySnapshot) {
+        lock.lock()
+        snapshot = newSnapshot
+        lock.unlock()
+    }
+
+    func upsertOfflineEntry(_ entry: LocalCopySnapshot.OfflineEntry, itemID: String) {
+        lock.lock()
+        snapshot.offlineEntries[itemID] = entry
+        lock.unlock()
+    }
+
+    func removeOfflineEntry(itemID: String) {
+        lock.lock()
+        snapshot.offlineEntries.removeValue(forKey: itemID)
+        lock.unlock()
+    }
+
+    func clearOfflineEntries() {
+        lock.lock()
+        snapshot.offlineEntries.removeAll()
+        lock.unlock()
+    }
+
+    func clearBackupDrive() {
+        lock.lock()
+        snapshot.backupRootURL = nil
+        snapshot.backupRecords.removeAll()
+        lock.unlock()
+    }
+
+    func downloadedURL(for item: MediaItem) -> URL? {
+        current().downloadedURL(for: item)
     }
 }
 
@@ -686,6 +807,23 @@ actor OfflineBackupCacheStore {
         return Set(manifest.entries.keys)
     }
 
+    func validEntriesSnapshot(destinationID: String) -> [String: LocalCopySnapshot.OfflineEntry] {
+        let (manifest, changed) = validatedManifest(for: destinationID)
+        if changed { saveManifest(manifest) }
+        let dir = cacheDir(for: destinationID)
+        var out: [String: LocalCopySnapshot.OfflineEntry] = [:]
+        out.reserveCapacity(manifest.entries.count)
+        for (id, entry) in manifest.entries {
+            out[id] = LocalCopySnapshot.OfflineEntry(
+                url: dir.appendingPathComponent(entry.fileName),
+                size: entry.size,
+                versionTag: entry.versionTag,
+                dateTimestamp: entry.dateTimestamp
+            )
+        }
+        return out
+    }
+
     func cachedFileURLIfValid(for item: MediaItem, destinationID: String) -> URL? {
         var manifest = loadManifest(for: destinationID)
         guard let entry = manifest.entries[item.id] else { return nil }
@@ -734,7 +872,7 @@ actor OfflineBackupCacheStore {
 
             let diskSize = Int64((try? finalURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             let recordedSize = diskSize > 0 ? diskSize : max(0, item.size)
-            manifest.entries[item.id] = OfflineCachedEntry(
+            let entry = OfflineCachedEntry(
                 itemID: item.id,
                 fileName: fileName,
                 size: recordedSize,
@@ -742,7 +880,19 @@ actor OfflineBackupCacheStore {
                 dateTimestamp: item.date.timeIntervalSince1970,
                 cachedAt: .now
             )
+            manifest.entries[item.id] = entry
             saveManifest(manifest)
+            if customRootDir == nil {
+                LocalCopyIndex.shared.upsertOfflineEntry(
+                    LocalCopySnapshot.OfflineEntry(
+                        url: finalURL,
+                        size: recordedSize,
+                        versionTag: entry.versionTag,
+                        dateTimestamp: entry.dateTimestamp
+                    ),
+                    itemID: item.id
+                )
+            }
         } catch {
             try? fm.removeItem(at: partURL)
         }
@@ -757,6 +907,9 @@ actor OfflineBackupCacheStore {
             let fileURL = cacheDir(for: destinationID).appendingPathComponent(entry.fileName)
             try? FileManager.default.removeItem(at: fileURL)
             saveManifest(manifest)
+            if customRootDir == nil {
+                LocalCopyIndex.shared.removeOfflineEntry(itemID: itemID)
+            }
         }
         let total = manifest.entries.values.reduce(Int64(0)) { $0 + max(0, $1.size) }
         return (manifest.entries.count, total)
@@ -839,11 +992,17 @@ actor OfflineBackupCacheStore {
     func clear(destinationID: String) {
         cache[destinationID] = nil
         try? FileManager.default.removeItem(at: cacheDir(for: destinationID))
+        if customRootDir == nil {
+            LocalCopyIndex.shared.clearOfflineEntries()
+        }
     }
 
     func clearAll() {
         cache.removeAll()
         try? FileManager.default.removeItem(at: customRootDir ?? BackupPaths.offlineCacheRootDir)
+        if customRootDir == nil {
+            LocalCopyIndex.shared.clearOfflineEntries()
+        }
     }
 }
 
@@ -999,23 +1158,37 @@ enum BackupPlanner {
         return BackupPlan(summary: summary, operations: operations, manifest: manifest)
     }
 
-    private static func isContentEqual(item: MediaItem, record: BackupRecord) -> Bool {
+    static func isVersionMatch(
+        item: MediaItem,
+        versionTag: String?,
+        dateTimestamp: TimeInterval,
+        size: Int64
+    ) -> Bool {
         let tagSame: Bool
-        if item.versionTag != nil || record.versionTag != nil {
-            tagSame = item.versionTag == record.versionTag
+        if item.versionTag != nil || versionTag != nil {
+            tagSame = item.versionTag == versionTag
         } else {
-            tagSame = Int64(item.date.timeIntervalSince1970.rounded()) == Int64(record.dateTimestamp.rounded())
+            tagSame = Int64(item.date.timeIntervalSince1970.rounded()) == Int64(dateTimestamp.rounded())
         }
         let sizeSame: Bool
-        if item.size <= 0 || record.size <= 0 {
+        if item.size <= 0 || size <= 0 {
             sizeSame = true
         } else {
-            sizeSame = item.size == record.size
+            sizeSame = item.size == size
         }
         return tagSame && sizeSame
     }
 
-    private static func verifyFileOnDisk(url: URL, expectedSize: Int64) -> Bool {
+    static func isContentEqual(item: MediaItem, record: BackupRecord) -> Bool {
+        isVersionMatch(
+            item: item,
+            versionTag: record.versionTag,
+            dateTimestamp: record.dateTimestamp,
+            size: record.size
+        )
+    }
+
+    static func verifyFileOnDisk(url: URL, expectedSize: Int64) -> Bool {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
         guard let vals = try? url.resourceValues(forKeys: keys),
               vals.isRegularFile == true else {
@@ -1576,6 +1749,7 @@ final class BackupManager {
     private(set) var offlineCacheSkippedOversizedCount: Int = 0
     private(set) var isVerifyingDrive = false
     private(set) var lastVerificationSummary: BackupVerificationSummary?
+    var globalPauseActive = false
 
     @ObservationIgnored private var latestItems: [MediaItem] = []
     @ObservationIgnored private var latestAccounts: [Account] = []
@@ -1618,7 +1792,75 @@ final class BackupManager {
         refreshOfflineCacheStats()
         Task { [weak self] in
             await self?.refreshDriveInfoAsync()
+            await self?.refreshLocalCopyIndex()
         }
+    }
+
+    // MARK: Local Copy Index
+
+    func localCopySnapshot() async -> LocalCopySnapshot {
+        guard hasDestination, let rootPath = config.backupRootPath else {
+            LocalCopyIndex.shared.update(.empty)
+            return .empty
+        }
+        let connected = isDriveConnected
+        let destID = BackupPaths.destinationID(for: rootPath)
+        let activeRecords = activeManifestSnapshot?.manifest.records
+        let offlineEntries = await OfflineBackupCacheStore.shared.validEntriesSnapshot(destinationID: destID)
+        let backupRecords: [String: BackupRecord]
+        let backupRootURL: URL?
+        if connected {
+            backupRootURL = URL(fileURLWithPath: rootPath)
+            if let activeRecords {
+                backupRecords = activeRecords
+            } else {
+                backupRecords = await Task.detached(priority: .utility) {
+                    BackupManifestStore.load(backupRootPath: rootPath, isConnected: true).records
+                }.value
+            }
+        } else {
+            backupRootURL = nil
+            backupRecords = [:]
+        }
+        let snapshot = LocalCopySnapshot(
+            offlineEntries: offlineEntries,
+            backupRootURL: backupRootURL,
+            backupRecords: backupRecords
+        )
+        LocalCopyIndex.shared.update(snapshot)
+        return snapshot
+    }
+
+    func refreshLocalCopyIndex(using manifest: BackupManifest? = nil) async {
+        guard hasDestination, let rootPath = config.backupRootPath else {
+            LocalCopyIndex.shared.update(.empty)
+            return
+        }
+        let connected = isDriveConnected
+        let destID = BackupPaths.destinationID(for: rootPath)
+        let offlineEntries = await OfflineBackupCacheStore.shared.validEntriesSnapshot(destinationID: destID)
+        let backupRecords: [String: BackupRecord]
+        let backupRootURL: URL?
+        if connected {
+            backupRootURL = URL(fileURLWithPath: rootPath)
+            if let manifest {
+                backupRecords = manifest.records
+            } else if let active = activeManifestSnapshot {
+                backupRecords = active.manifest.records
+            } else {
+                backupRecords = await Task.detached(priority: .utility) {
+                    BackupManifestStore.load(backupRootPath: rootPath, isConnected: true).records
+                }.value
+            }
+        } else {
+            backupRootURL = nil
+            backupRecords = [:]
+        }
+        LocalCopyIndex.shared.update(LocalCopySnapshot(
+            offlineEntries: offlineEntries,
+            backupRootURL: backupRootURL,
+            backupRecords: backupRecords
+        ))
     }
 
     // MARK: Derived Properties
@@ -1961,7 +2203,7 @@ final class BackupManager {
         let selectedPath = config.selectedFolderPath
         let mirror = config.mirrorDeletions
         Task { [weak self] in
-            let result = await Task.detached(priority: .utility) { () -> (count: Int, bytes: Int64, skippedOversized: Int) in
+            let result = await Task.detached(priority: .utility) { () -> (count: Int, bytes: Int64, skippedOversized: Int, queued: Int) in
                 var validPending: [String: MediaItem]? = nil
                 if let selectedPath, !latestPending.isEmpty {
                     let plan = BackupPlanner.buildPlan(
@@ -1990,14 +2232,20 @@ final class BackupManager {
                     guard !stats.cachedIDs.contains(item.id), limitBytes > 0, item.size > limitBytes else { return count }
                     return count + 1
                 } ?? 0
-                return (stats.count, stats.bytes, oversized)
+                let queued = validPending?.values.reduce(0) { count, item in
+                    guard !stats.cachedIDs.contains(item.id) else { return count }
+                    let remaining = max(0, limitBytes - stats.bytes)
+                    return (item.size <= 0 || item.size <= remaining) ? count + 1 : count
+                } ?? 0
+                return (stats.count, stats.bytes, oversized, queued)
             }.value
             await MainActor.run {
                 guard let self else { return }
                 self.offlineCacheItemCount = result.count
                 self.offlineCacheBytes = result.bytes
                 self.offlineCacheSkippedOversizedCount = result.skippedOversized
-                if !self.isDriveConnected && !self.libraryIsSyncing {
+                self.offlineCacheQueuedCount = result.queued
+                if !self.isDriveConnected && !self.libraryIsSyncing && result.queued > 0 {
                     self.startOfflineCaching(userInitiated: true)
                 }
             }
@@ -2029,11 +2277,6 @@ final class BackupManager {
             limitBytes: offlineCacheLimitBytes
         )
 
-        let items = latestItems
-        let accounts = latestAccounts
-        let mirror = config.mirrorDeletions
-        let limitBytes = offlineCacheLimitBytes
-
         offlineCacheTask = Task { [weak self] in
             await previousTask?.value
             guard !Task.isCancelled, let self, self.offlineCacheGeneration == gen else { return }
@@ -2043,13 +2286,17 @@ final class BackupManager {
                 self.cancelOfflineCaching(nextState: .idle)
                 return
             }
+            let currentItems = self.latestItems
+            let currentAccounts = self.latestAccounts
+            let currentMirror = self.config.mirrorDeletions
+            let currentLimitBytes = self.offlineCacheLimitBytes
             await self.executeOfflineCaching(
-                items: items,
-                accounts: accounts,
+                items: currentItems,
+                accounts: currentAccounts,
                 selectedPath: selectedPath,
                 rootPath: rootPath,
-                mirrorDeletions: mirror,
-                limitBytes: limitBytes,
+                mirrorDeletions: currentMirror,
+                limitBytes: currentLimitBytes,
                 generation: gen,
                 userInitiated: userInitiated
             )
@@ -2096,6 +2343,7 @@ final class BackupManager {
                 self.offlineCacheItemCount = stats.count
                 self.offlineCacheBytes = stats.bytes
             }
+            await self?.refreshLocalCopyIndex()
         }
     }
 
@@ -2148,7 +2396,7 @@ final class BackupManager {
                 pauseBackup(reason: .waitingForCharger)
             }
         } else {
-            if case .paused(.waitingForCharger) = state, isDriveConnected {
+            if case .paused(.waitingForCharger) = state, isDriveConnected, !globalPauseActive {
                 startOrResumeBackup()
             }
         }
@@ -2192,7 +2440,7 @@ final class BackupManager {
             }
         } else if case .pausedWaitingForNetwork = offlineCacheState {
             offlineCacheState = .idle
-            if !isDriveConnected && !libraryIsSyncing && config.offlineCacheLimitMB > 0 {
+            if !globalPauseActive && !isDriveConnected && !libraryIsSyncing && config.offlineCacheLimitMB > 0 {
                 startOfflineCaching(userInitiated: false)
             }
         }
@@ -2214,6 +2462,7 @@ final class BackupManager {
             }
         } else if case .paused(let current) = state,
                   current == .waitingForNetwork || current == .waitingForUnmeteredNetwork {
+            guard !globalPauseActive else { return }
             if isDriveConnected {
                 startOrResumeBackup()
             } else {
@@ -2359,6 +2608,9 @@ final class BackupManager {
             self.offlineCacheBytes = cacheStats.bytes
             self.offlineCacheQueuedCount = queuedCount
             self.offlineCacheSkippedOversizedCount = result.skippedOversizedCount
+            Task { [weak self] in
+                await self?.refreshLocalCopyIndex(using: plan.manifest)
+            }
 
             if self.state == .scanning {
                 self.state = .idle
@@ -2386,7 +2638,7 @@ final class BackupManager {
                 } else {
                     alreadyWaitingForNet = false
                 }
-                if self.offlineCacheState != .pausedByUser && self.offlineCacheState != .caching && !alreadyWaitingForNet {
+                if !self.globalPauseActive && self.offlineCacheState != .pausedByUser && self.offlineCacheState != .caching && !alreadyWaitingForNet {
                     self.startOfflineCaching(userInitiated: false)
                 }
             } else if connected && self.offlineCacheState == .caching {
@@ -2444,6 +2696,8 @@ final class BackupManager {
             }
             return
         }
+        debounceScanTask?.cancel()
+        scanTask?.cancel()
         runTask?.cancel()
         setPausedState(reason)
 
@@ -2463,7 +2717,7 @@ final class BackupManager {
     }
 
     private func triggerAutoBackupIfEligible() {
-        guard hasDestination, isDriveConnected else { return }
+        guard hasDestination, isDriveConnected, !globalPauseActive else { return }
         if state == .backingUp { return }
         if config.onlyWhileCharging && !PowerSourceMonitor.isOnExternalPower() { return }
 
@@ -3001,6 +3255,7 @@ final class BackupManager {
         backedUpItemCount = manifest.records.count
         lastBackupDate = manifest.lastBackupDate
         await refreshDriveInfoAsync()
+        await refreshLocalCopyIndex(using: manifest)
         clearPersistedPause()
 
         let bytesStr = ByteCountFormatter.string(fromByteCount: bytesTransferred, countStyle: .file)
@@ -3764,6 +4019,7 @@ final class BackupManager {
         let nowConnected = isDriveConnected
 
         if wasConnected && !nowConnected {
+            LocalCopyIndex.shared.clearBackupDrive()
             if state == .backingUp {
                 let previousRun = runTask
                 pauseBackup(reason: .driveDisconnected)

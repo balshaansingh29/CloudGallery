@@ -301,6 +301,7 @@ actor DuplicateEngine {
         items allItems: [MediaItem],
         accounts: [Account],
         options: DuplicateScanOptions,
+        localCopies: LocalCopySnapshot = .empty,
         progress: @escaping @Sendable (Int, Int, String) async -> Void
     ) async -> [DuplicateGroup] {
         ensureLoaded()
@@ -320,7 +321,12 @@ actor DuplicateEngine {
         // 1. Exact Matches (SHA-256 for local files with size collisions + strict metadata fallback)
         if options.mode == .all || options.mode == .exact {
             await progress(0, filtered.count, "Checking exact copies…")
-            let exactGroups = await findExactGroups(items: filtered, accountsByID: accountsByID, rule: options.keepRule)
+            let exactGroups = await findExactGroups(
+                items: filtered,
+                accountsByID: accountsByID,
+                localCopies: localCopies,
+                rule: options.keepRule
+            )
             for g in exactGroups {
                 result.append(g)
                 for item in g.items { claimedIDs.insert(item.id) }
@@ -353,6 +359,7 @@ actor DuplicateEngine {
                 let fps = await ensureVisualFingerprints(
                     for: candidates,
                     accountsByID: accountsByID,
+                    localCopies: localCopies,
                     progress: progress
                 )
                 if Task.isCancelled { return [] }
@@ -401,6 +408,7 @@ actor DuplicateEngine {
     private func findExactGroups(
         items: [MediaItem],
         accountsByID: [String: Account],
+        localCopies: LocalCopySnapshot,
         rule: DuplicateKeepRule
     ) async -> [DuplicateGroup] {
         // Bucket by (kind, size) so we only hash files that share an identical byte size.
@@ -419,16 +427,13 @@ actor DuplicateEngine {
                     computedHashes[item.id] = hit.hash
                     continue
                 }
-                if let account = accountsByID[item.accountID],
-                   account.kind == .local,
-                   let root = account.rootPath {
-                    let url = URL(fileURLWithPath: root).appendingPathComponent(item.remoteID)
-                    let vals = try? url.resourceValues(forKeys: [.fileAllocatedSizeKey, .fileSizeKey])
-                    let alloc = vals?.fileAllocatedSize ?? -1
-                    let fSize = vals?.fileSize ?? 0
-                    if alloc > 0 || fSize == 0 {
-                        localTodo.append((item, url, tag))
-                    }
+                let account = accountsByID[item.accountID]
+                if let url = VideoFrameService.localDownloadedURL(
+                    for: item,
+                    account: account,
+                    localCopies: localCopies
+                ) {
+                    localTodo.append((item, url, tag))
                 }
             }
         }
@@ -562,6 +567,7 @@ actor DuplicateEngine {
     private func ensureVisualFingerprints(
         for items: [MediaItem],
         accountsByID: [String: Account],
+        localCopies: LocalCopySnapshot,
         progress: @escaping @Sendable (Int, Int, String) async -> Void
     ) async -> [String: VisualFP] {
         var out: [String: VisualFP] = [:]
@@ -597,7 +603,12 @@ actor DuplicateEngine {
                     let account = accountsByID[item.accountID]
                     group.addTask {
                         if Task.isCancelled { return nil }
-                        let cg = await Self.loadSmallCGImage(item: item, account: account, thumbDir: thumbDir)
+                        let cg = await Self.loadSmallCGImage(
+                            item: item,
+                            account: account,
+                            thumbDir: thumbDir,
+                            localCopies: localCopies
+                        )
                         guard let cg, let fp = Self.extractFingerprint(from: cg, item: item) else { return nil }
                         return (item.id, fp)
                     }
@@ -626,17 +637,16 @@ actor DuplicateEngine {
         return out
     }
 
-    private static func loadSmallCGImage(item: MediaItem, account: Account?, thumbDir: URL) async -> CGImage? {
-        if let account, account.kind == .local, let root = account.rootPath {
-            let url = URL(fileURLWithPath: root).appendingPathComponent(item.remoteID)
-            let vals = try? url.resourceValues(forKeys: [.fileAllocatedSizeKey, .fileSizeKey])
-            let alloc = vals?.fileAllocatedSize ?? -1
-            let fSize = vals?.fileSize ?? 0
-            if (alloc > 0 || fSize == 0),
-               item.kind == .photo,
-               let cg = ImageDecoding.downsampledCG(url: url, maxPixel: 120) {
-                return cg
-            }
+    private static func loadSmallCGImage(
+        item: MediaItem,
+        account: Account?,
+        thumbDir: URL,
+        localCopies: LocalCopySnapshot
+    ) async -> CGImage? {
+        if item.kind == .photo,
+           let url = VideoFrameService.localDownloadedURL(for: item, account: account, localCopies: localCopies),
+           let cg = ImageDecoding.downsampledCG(url: url, maxPixel: 120) {
+            return cg
         }
 
         let key = ThumbnailService.key(for: item)

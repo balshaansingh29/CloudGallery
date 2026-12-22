@@ -250,6 +250,10 @@ struct OnlineVideoScanLoadingBar: View {
                         Image(systemName: "bolt.slash")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                    } else if progress.pauseReason == .pausedAll {
+                        Image(systemName: "pause.circle")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
                     }
                     Text("Paused \(progress.completed)/\(progress.total)")
                         .font(.caption2.monospacedDigit())
@@ -257,7 +261,9 @@ struct OnlineVideoScanLoadingBar: View {
                 }
                 .help(progress.pauseReason == .waitingForCharger
                       ? "Paused until this Mac is charging"
-                      : "Paused while playing video")
+                      : progress.pauseReason == .pausedAll
+                        ? "Paused (all background processes paused)"
+                        : "Paused while playing video")
             } else {
                 Text("\(progress.completed)/\(progress.total)")
                     .font(.caption2.monospacedDigit())

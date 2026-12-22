@@ -150,6 +150,29 @@ actor ThumbnailService {
         let file = directory.appendingPathComponent(Hashing.sha256Hex(key) + ".jpg")
         if let data = try? Data(contentsOf: file, options: .mappedIfSafe),
            let img = ImageDecoding.downsampled(data: data, maxPixel: maxPixel) { return img }
+
+        // Prefer an already-downloaded copy from offline pre-cache or a connected backup drive
+        // before requesting a thumbnail over the network.
+        if let downloaded = LocalCopyIndex.shared.downloadedURL(for: item) {
+            let localImage: NSImage?
+            if item.kind == .photo, let cg = ImageDecoding.downsampledCG(url: downloaded, maxPixel: maxPixel) {
+                localImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            } else if item.kind == .video {
+                localImage = await VideoFrameService.thumbnailFromLocalFile(url: downloaded, maxPixel: maxPixel)
+            } else {
+                localImage = nil
+            }
+            if let localImage {
+                if (UserDefaults.standard.object(forKey: "cacheThumbnailsOnDisk") as? Bool) ?? true,
+                   let cg = localImage.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                   let jpeg = ImageEncoding.jpeg(cg, quality: 0.82),
+                   (try? jpeg.write(to: file, options: .atomic)) != nil {
+                    CacheManager.noteDiskWrite()
+                }
+                return localImage
+            }
+        }
+
         guard let account else { return nil }
 
         await throttle.acquire()
@@ -365,37 +388,57 @@ actor VideoFrameService {
         return allocated == 0 && size > 0
     }
 
-    /// Returns the local file URL if the item is on a local source and is downloaded (not an online-only placeholder).
-    nonisolated static func localDownloadedURL(for item: MediaItem, account: Account?) -> URL? {
-        guard let account, account.kind == .local, let root = account.rootPath else { return nil }
-        let url = URL(fileURLWithPath: root).appendingPathComponent(item.remoteID)
-        guard let vals = try? url.resourceValues(forKeys: [
-            .fileAllocatedSizeKey, .fileSizeKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey
-        ]) else { return nil }
-        if vals.isUbiquitousItem == true,
-           vals.ubiquitousItemDownloadingStatus == .notDownloaded {
-            return nil
+    /// Returns an already-downloaded local file URL if available — checking in order:
+    /// 1. A materialized file on a local / File Provider source (skipping cloud-only placeholders).
+    /// 2. The offline backup pre-cache.
+    /// 3. A connected external backup drive copy matching the item's current version and size.
+    nonisolated static func localDownloadedURL(
+        for item: MediaItem,
+        account: Account?,
+        localCopies: LocalCopySnapshot? = nil
+    ) -> URL? {
+        if let account, account.kind == .local, let root = account.rootPath {
+            let url = URL(fileURLWithPath: root).appendingPathComponent(item.remoteID)
+            if let vals = try? url.resourceValues(forKeys: [
+                .fileAllocatedSizeKey, .fileSizeKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey
+            ]) {
+                let notDownloaded = vals.isUbiquitousItem == true
+                    && vals.ubiquitousItemDownloadingStatus == .notDownloaded
+                let allocated = vals.fileAllocatedSize ?? -1
+                let size = vals.fileSize ?? 0
+                if !notDownloaded && (allocated > 0 || size == 0) {
+                    return url
+                }
+            }
         }
-        let allocated = vals.fileAllocatedSize ?? -1
-        let size = vals.fileSize ?? 0
-        guard allocated > 0 || size == 0 else { return nil }
-        return url
+        return (localCopies ?? LocalCopyIndex.shared.current()).downloadedURL(for: item)
+    }
+
+    static func thumbnailFromLocalFile(url: URL, maxPixel: Int) async -> NSImage? {
+        await loadFrame(asset: AVURLAsset(url: url), frameTime: 0.1, maxPixel: maxPixel)
     }
 
     /// Samples upright frames across a local video for face detection.
-    static func extractScanFrames(url: URL, maxPixel: Int = 960) async -> [(image: CGImage, frameTime: Double)] {
-        await extractScanFrames(asset: AVURLAsset(url: url), maxFrames: 8, maxPixel: maxPixel)
+    static func extractScanFrames(url: URL, maxFrames: Int = 8, maxPixel: Int = 960) async -> [(image: CGImage, frameTime: Double)] {
+        await extractScanFrames(asset: AVURLAsset(url: url), maxFrames: maxFrames, maxPixel: maxPixel)
     }
 
     /// Gently streams a small set of upright frames from a cloud or online-only video with a bounded timeout.
+    /// Any already-downloaded local copy (local folder, offline cache, or connected backup drive) is used directly.
     /// Any File Provider / iCloud Drive placeholder temporarily materialized for reading is evicted back to cloud-only.
     static func extractOnlineScanFrames(
         item: MediaItem,
         account: Account?,
         maxFrames: Int = 4,
         maxPixel: Int = 960,
-        timeoutSeconds: Double = 22
+        timeoutSeconds: Double = 22,
+        localCopies: LocalCopySnapshot? = nil
     ) async -> [(image: CGImage, frameTime: Double)]? {
+        if let downloaded = Self.localDownloadedURL(for: item, account: account, localCopies: localCopies) {
+            let frames = await extractScanFrames(url: downloaded, maxFrames: maxFrames, maxPixel: maxPixel)
+            return frames.isEmpty ? nil : frames
+        }
+
         guard let account else { return nil }
 
         let localPlaceholderURL: URL? = {
